@@ -3,6 +3,9 @@
 
     <!-- Android 11+ 读取已安装应用列表所需权限 -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <!-- 在线规则组订阅需要联网 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <application
         android:allowBackup="true"
@@ -28,7 +31,13 @@
             android:exported="false"
             android:label="IP/CIDR 规则" />
 
-        <!-- 供 Hook 进程读取持久化的排除应用列表与 IP 规则；只读，无自定义权限 -->
+        <!-- 在线规则组订阅页 -->
+        <activity
+            android:name="com.zqstudio.easyxposed.SubActivity"
+            android:exported="false"
+            android:label="规则组订阅" />
+
+        <!-- 供 Hook 进程读取持久化的排除应用列表、IP 规则与规则组文件；只读，无自定义权限 -->
         <provider
             android:name=".utils.ConfigProvider"
             android:authorities="com.zqstudio.easyxposed.config"

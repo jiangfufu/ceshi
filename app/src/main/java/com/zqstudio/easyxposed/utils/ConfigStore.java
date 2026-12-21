@@ -3,6 +3,9 @@ package com.zqstudio.easyxposed.utils;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.File;
 import java.io.FileOutputStream;
 import java.net.Inet6Address;
@@ -20,16 +23,18 @@ import java.util.regex.Pattern;
 /**
  * 统一的代理分流配置存取层。
  *
- * 保存两类配置：
+ * 保存三类配置：
  * 1. 排除应用列表（勾选 = 直连不走代理）；
- * 2. IP/CIDR 规则列表（proxy = 强制走代理，direct = 强制直连）。
+ * 2. IP/CIDR 手写规则（proxy = 强制走代理，direct = 强制直连）；
+ * 3. 在线规则组订阅（每个订阅一份 CIDR 文本文件 + 元数据）。
  *
  * 关键点：
  * 1. 用 MODE_PRIVATE 写入，避免 API 24+ 使用 MODE_WORLD_READABLE 抛 SecurityException；
  * 2. commit() 同步落盘，配置开机/进程重启后仍然存在；
  * 3. Hook 侧通过本模块导出的 ContentProvider 读取，绕开 XSharedPreferences 在 SELinux
  *    category 隔离下无法读取其它 app 私有目录的问题；
- * 4. 额外写一份影子配置到 /data/local/tmp（如果系统允许），作为 Provider 不可用时的兜底；
+ * 4. 规则组内容存成独立文件（filesDir/rulesets/<id>.list），不塞进 SharedPreferences，
+ *    因为单个规则组可能有上万条网段；
  * 5. 不发送配置变更广播，也不触发加速器重连；改动只在下次建立代理隧道时生效。
  */
 public final class ConfigStore {
@@ -38,14 +43,25 @@ public final class ConfigStore {
     public static final String PREF_NAME = "proxy_exclude_config";
     public static final String KEY_EXCLUDED = "excluded_packages";
     public static final String KEY_IP_RULES = "ip_rules";
+    public static final String KEY_SUBS = "rule_subscriptions";
     public static final String KEY_VERSION = "config_version";
 
     /** 供 Hook 进程跨进程读取配置的 ContentProvider。 */
     public static final String AUTHORITY = "com.zqstudio.easyxposed.config";
     public static final String CONTENT_URI = "content://" + AUTHORITY + "/excluded";
     public static final String CONTENT_URI_RULES = "content://" + AUTHORITY + "/rules";
+    public static final String CONTENT_URI_SUBS = "content://" + AUTHORITY + "/subs";
+    /** 规则组内容文件：content://<authority>/sub/<id> */
+    public static final String CONTENT_URI_SUB_FILE_PREFIX = "content://" + AUTHORITY + "/sub/";
+
     public static final String COLUMN_PACKAGE = "package_name";
     public static final String COLUMN_RULE = "rule";
+
+    public static final String COLUMN_SUB_ID = "sub_id";
+    public static final String COLUMN_SUB_ACTION = "sub_action";
+    public static final String COLUMN_SUB_NAME = "sub_name";
+    public static final String COLUMN_SUB_COUNT = "sub_count";
+    public static final String COLUMN_SUB_MTIME = "sub_mtime";
 
     /** 规则动作：proxy = 强制走代理；direct = 强制直连。 */
     public static final String RULE_PROXY = "proxy";
@@ -53,14 +69,42 @@ public final class ConfigStore {
     /** 规则字符串分隔符，格式为 "action|cidr"，例如 "proxy|203.208.32.0/19"。 */
     public static final String RULE_SEPARATOR = "|";
 
+    /** 规则组文件目录名（位于 app 私有 filesDir 下）。 */
+    public static final String SUBS_DIR = "rulesets";
+    public static final String SUB_FILE_SUFFIX = ".list";
+
+    /**
+     * 内置可选规则组（来自 MetaCubeX/meta-rules-dat，纯文本 CIDR 列表）。
+     * 用户在规则组页一键添加即可，不默认启用 —— 本模块的核心是劫持全部流量走加速器，
+     * 默认必须保持"全部走代理"。
+     */
+    public static final String META_BASE =
+            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo-lite/geoip/";
+
+    /** {id, 显示名, 相对 META_BASE 的文件名, 动作} */
+    public static final String[][] PRESET_SUBS = {
+            {"cn", "国内网段 (CN)", "cn.list", RULE_DIRECT},
+            {"private", "私有/保留地址", "private.list", RULE_DIRECT},
+            {"apple", "Apple 服务", "apple.list", RULE_PROXY},
+            {"bilibili", "Bilibili", "bilibili.list", RULE_PROXY},
+            {"telegram", "Telegram", "telegram.list", RULE_PROXY},
+            {"google", "Google", "google.list", RULE_PROXY},
+            {"netflix", "Netflix", "netflix.list", RULE_PROXY},
+            {"twitter", "Twitter / X", "twitter.list", RULE_PROXY},
+            {"facebook", "Facebook / Meta", "facebook.list", RULE_PROXY},
+    };
+
     /** 影子配置文件：系统允许时可供 Hook 侧在 Provider 不可用时冷启动读取。 */
     public static final String SHADOW_PATH = "/data/local/tmp/easyxposed_excluded.cfg";
     public static final String SHADOW_RULES_PATH = "/data/local/tmp/easyxposed_rules.cfg";
+    public static final String SHADOW_SUBS_PATH = "/data/local/tmp/easyxposed_subs.cfg";
 
     private static final Pattern IPV4_PATTERN =
             Pattern.compile("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$");
     /** 仅允许十六进制数字与冒号，避免 InetAddress.getByName 触发 DNS 解析。 */
     private static final Pattern IPV6_PATTERN = Pattern.compile("^[0-9a-fA-F:]+$");
+    /** 规则组 ID 只允许字母数字下划线短横，防止路径穿越。 */
+    private static final Pattern SUB_ID_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,48}$");
 
     private ConfigStore() {
     }
@@ -86,7 +130,7 @@ public final class ConfigStore {
         writeShadow(SHADOW_PATH, excluded);
     }
 
-    // ------------------------------------------------------------------ IP/CIDR 规则
+    // ------------------------------------------------------------------ IP/CIDR 手写规则
 
     /** 读取规则列表，返回已排序的 "action|cidr" 字符串；非法项会被丢弃。 */
     public static List<String> loadRules(Context ctx) {
@@ -209,6 +253,44 @@ public final class ConfigStore {
         return null;
     }
 
+    /**
+     * 从订阅文本的一行中提取 CIDR；不是 IP 网段则返回 null。
+     *
+     * 兼容三种常见写法：
+     * - 纯网段：{@code 1.2.3.0/24}
+     * - classical 文本：{@code IP-CIDR,1.2.3.0/24,DIRECT,no-resolve}
+     * - 带前缀的 classical：{@code IP-CIDR6,2001:db8::/32,DIRECT}
+     *
+     * 域名类行（DOMAIN / DOMAIN-SUFFIX / GEOSITE / PROCESS-NAME 等）一律返回 null ——
+     * VpnService.Builder 只处理 IP 路由，看不到域名。
+     */
+    public static String extractCidrFromLine(String line) {
+        if (line == null) return null;
+        String s = line.trim();
+        if (s.isEmpty() || s.startsWith("#") || s.startsWith("//") || s.startsWith(";")) {
+            return null;
+        }
+
+        String candidate = s;
+        if (s.indexOf(',') >= 0) {
+            String[] parts = s.split(",");
+            if (parts.length < 2) return null;
+            String type = parts[0].trim().toUpperCase();
+            if (!type.startsWith("IP-CIDR") && !type.startsWith("IP6-CIDR")
+                    && !type.startsWith("IPCIDR")) {
+                return null;
+            }
+            candidate = parts[1].trim();
+        }
+
+        // 去掉可能存在的引号与注释后缀
+        candidate = candidate.replace("\"", "").replace("'", "").trim();
+        int hash = candidate.indexOf('#');
+        if (hash > 0) candidate = candidate.substring(0, hash).trim();
+
+        return normalizeCidr(candidate);
+    }
+
     private static final Comparator<String> RULE_ORDER = new Comparator<String>() {
         @Override
         public int compare(String a, String b) {
@@ -222,6 +304,179 @@ public final class ConfigStore {
             return pa[1].compareToIgnoreCase(pb[1]);
         }
     };
+
+    // ------------------------------------------------------------------ 在线规则组订阅
+
+    /** 一条在线规则组订阅。 */
+    public static final class Subscription {
+        public String id;
+        public String name;
+        public String url;
+        public String action;
+        public boolean enabled;
+        /** 最近一次成功下载解析出的网段条数。 */
+        public int count;
+        /** 规则组文件最近修改时间；Hook 侧据此判断是否需要重新解析。 */
+        public long mtime;
+        /** 最近一次下载的错误信息，成功时为 null。 */
+        public String error;
+
+        public Subscription() {
+        }
+
+        public Subscription(String id, String name, String url, String action) {
+            this.id = id;
+            this.name = name;
+            this.url = url;
+            this.action = action;
+            this.enabled = true;
+        }
+
+        JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("id", id);
+                o.put("name", name);
+                o.put("url", url);
+                o.put("action", action);
+                o.put("enabled", enabled);
+                o.put("count", count);
+                o.put("mtime", mtime);
+                if (error != null) o.put("error", error);
+            } catch (Throwable ignored) {
+            }
+            return o;
+        }
+
+        static Subscription fromJson(JSONObject o) {
+            if (o == null) return null;
+            String id = o.optString("id", "");
+            if (!isValidSubId(id)) return null;
+            Subscription s = new Subscription();
+            s.id = id;
+            s.name = o.optString("name", id);
+            s.url = o.optString("url", "");
+            String action = o.optString("action", RULE_DIRECT);
+            s.action = RULE_PROXY.equals(action) ? RULE_PROXY : RULE_DIRECT;
+            s.enabled = o.optBoolean("enabled", true);
+            s.count = o.optInt("count", 0);
+            s.mtime = o.optLong("mtime", 0L);
+            s.error = o.has("error") ? o.optString("error", null) : null;
+            return s;
+        }
+    }
+
+    public static boolean isValidSubId(String id) {
+        return id != null && SUB_ID_PATTERN.matcher(id).matches();
+    }
+
+    /** 读取全部订阅（含未启用的）；返回可变列表。 */
+    public static List<Subscription> loadSubs(Context ctx) {
+        List<Subscription> out = new ArrayList<Subscription>();
+        SharedPreferences sp = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+        String raw = sp.getString(KEY_SUBS, null);
+        if (raw == null || raw.isEmpty()) return out;
+        try {
+            JSONArray arr = new JSONArray(raw);
+            for (int i = 0; i < arr.length(); i++) {
+                Subscription s = Subscription.fromJson(arr.optJSONObject(i));
+                if (s != null) out.add(s);
+            }
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    /** 保存全部订阅：同步落盘 + 影子文件兜底。 */
+    public static void saveSubs(Context ctx, Collection<Subscription> subs) {
+        JSONArray arr = new JSONArray();
+        List<String> shadow = new ArrayList<String>();
+        if (subs != null) {
+            for (Subscription s : subs) {
+                if (s == null || !isValidSubId(s.id)) continue;
+                arr.put(s.toJson());
+                // 影子文件只带 Hook 需要的最小字段：id|action|mtime
+                shadow.add(s.id + "|" + s.action + "|" + s.mtime);
+            }
+        }
+        SharedPreferences sp = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+        SharedPreferences.Editor e = sp.edit();
+        e.putString(KEY_SUBS, arr.toString());
+        e.putLong(KEY_VERSION, sp.getLong(KEY_VERSION, 0L) + 1L);
+        e.commit();
+        writeShadow(SHADOW_SUBS_PATH, shadow);
+    }
+
+    /** 规则组内容文件：<filesDir>/rulesets/<id>.list */
+    public static File subFile(Context ctx, String id) {
+        File dir = new File(ctx.getFilesDir(), SUBS_DIR);
+        if (!dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        return new File(dir, id + SUB_FILE_SUFFIX);
+    }
+
+    /** 删除规则组内容文件。 */
+    public static void deleteSubFile(Context ctx, String id) {
+        if (!isValidSubId(id)) return;
+        File f = subFile(ctx, id);
+        if (f.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            f.delete();
+        }
+    }
+
+    /** 内置规则组 ID → 显示名；未知返回 null。 */
+    public static String presetName(String id) {
+        for (String[] p : PRESET_SUBS) {
+            if (p[0].equals(id)) return p[1];
+        }
+        return null;
+    }
+
+    /** 内置规则组 ID → 完整订阅地址；未知返回 null。 */
+    public static String presetUrl(String id) {
+        for (String[] p : PRESET_SUBS) {
+            if (p[0].equals(id)) return META_BASE + p[2];
+        }
+        return null;
+    }
+
+    /** 内置规则组 ID → 动作；未知返回 null。 */
+    public static String presetAction(String id) {
+        for (String[] p : PRESET_SUBS) {
+            if (p[0].equals(id)) return p[3];
+        }
+        return null;
+    }
+
+    /**
+     * 为一个订阅地址生成备用镜像。
+     * raw.githubusercontent.com 在部分网络下不可达时，可回退到 jsDelivr。
+     */
+    public static List<String> mirrorUrls(String url) {
+        List<String> out = new ArrayList<String>();
+        if (url == null) return out;
+        out.add(url);
+        final String rawPrefix = "https://raw.githubusercontent.com/";
+        if (url.startsWith(rawPrefix)) {
+            String rest = url.substring(rawPrefix.length());
+            int firstSlash = rest.indexOf('/');
+            if (firstSlash > 0) {
+                String owner = rest.substring(0, firstSlash);
+                String tail = rest.substring(firstSlash + 1);
+                int secondSlash = tail.indexOf('/');
+                if (secondSlash > 0) {
+                    String repo = tail.substring(0, secondSlash);
+                    String path = tail.substring(secondSlash + 1);
+                    out.add("https://cdn.jsdelivr.net/gh/" + owner + "/" + repo + "@" + path);
+                    out.add("https://fastly.jsdelivr.net/gh/" + owner + "/" + repo + "@" + path);
+                }
+            }
+        }
+        return out;
+    }
 
     // ------------------------------------------------------------------ 影子文件
 

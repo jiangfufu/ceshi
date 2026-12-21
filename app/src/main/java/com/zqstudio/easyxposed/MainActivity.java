@@ -44,6 +44,7 @@ public class MainActivity extends Activity {
     private TextView tvCount;
     private TextView tvTotal;
     private TextView tvRulesCount;
+    private TextView tvSubsCount;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -57,9 +58,11 @@ public class MainActivity extends Activity {
         tvCount = findViewById(R.id.tv_count);
         tvTotal = findViewById(R.id.tv_total);
         tvRulesCount = findViewById(R.id.tv_rules_count);
+        tvSubsCount = findViewById(R.id.tv_subs_count);
         Button btnSelectAll = findViewById(R.id.btn_select_all);
         Button btnClear = findViewById(R.id.btn_clear);
         View btnOpenRules = findViewById(R.id.btn_open_rules);
+        View btnOpenSubs = findViewById(R.id.btn_open_subs);
 
         adapter = new AppAdapter();
         lvApps.setAdapter(adapter);
@@ -87,22 +90,36 @@ public class MainActivity extends Activity {
         btnOpenRules.setOnClickListener(v ->
                 startActivity(new Intent(MainActivity.this, RuleActivity.class)));
 
+        btnOpenSubs.setOnClickListener(v ->
+                startActivity(new Intent(MainActivity.this, SubActivity.class)));
+
         updateCount();
         updateRulesCount();
+        updateSubsCount();
         loadApps();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        // 从规则页返回后刷新规则条数
+        // 从规则页/订阅页返回后刷新条数
         updateRulesCount();
+        updateSubsCount();
     }
 
     private void updateRulesCount() {
         if (tvRulesCount != null) {
             tvRulesCount.setText(String.valueOf(ConfigStore.loadRules(this).size()));
         }
+    }
+
+    private void updateSubsCount() {
+        if (tvSubsCount == null) return;
+        int enabled = 0;
+        for (ConfigStore.Subscription s : ConfigStore.loadSubs(this)) {
+            if (s.enabled) enabled++;
+        }
+        tvSubsCount.setText(String.valueOf(enabled));
     }
 
     /** 异步加载已安装应用，避免阻塞 UI。 */

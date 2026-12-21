@@ -19,7 +19,7 @@
     <string name="rule_input_hint">输入 CIDR，例如 203.208.32.0/19 或 2001:db8::/32</string>
     <string name="rule_add_proxy">+ 强制代理</string>
     <string name="rule_add_direct">+ 强制直连</string>
-    <string name="rule_hint">强制代理 = 从国内直连网段中扣除，确保进入加速器隧道；强制直连 = 加入排除路由，不进隧道。同一 CIDR 只保留一条规则。</string>
+    <string name="rule_hint">强制代理 = 从直连网段中扣除，确保进入加速器隧道；强制直连 = 加入排除路由，不进隧道。同一 CIDR 只保留一条规则。</string>
     <string name="rule_count_label">当前规则</string>
     <string name="rule_empty">暂无规则，默认全部走代理</string>
     <string name="rule_delete">删除</string>
@@ -34,4 +34,41 @@
     <string name="open_rules">IP / CIDR 规则</string>
     <string name="open_rules_sub">强制代理 / 强制直连</string>
     <string name="rule_count_unit">条</string>
+    <string name="open_subs">在线规则组订阅</string>
+    <string name="open_subs_sub">内置规则组 / 自定义订阅链接</string>
+    <string name="sub_count_unit">组</string>
+
+    <!-- 在线规则组订阅页 -->
+    <string name="sub_page_title">规则组订阅</string>
+    <string name="sub_badge_online">在线订阅</string>
+    <string name="sub_tip">在线拉取最新 IP 网段规则 · 只保留 IP 网段，域名规则自动丢弃</string>
+    <string name="sub_add_preset">+ 内置规则组</string>
+    <string name="sub_add_custom">+ 自定义订阅</string>
+    <string name="sub_refresh_all">全部刷新</string>
+    <string name="sub_hint">默认全部关闭：模块的核心是把全部应用流量劫持进加速器，启用「国内直连」等组会把对应流量排除在隧道外。点整行可启用/停用，改动在下次建立代理连接时生效。</string>
+    <string name="sub_count_label">订阅</string>
+    <string name="sub_count_fmt">共 %1$d 组 · 已启用 %2$d 组 · 生效网段 %3$d 条</string>
+    <string name="sub_empty">暂无订阅，默认全部走代理</string>
+    <string name="sub_toggle_action">切换动作</string>
+    <string name="sub_refresh">刷新</string>
+    <string name="sub_preset_all_added">内置规则组已全部添加</string>
+    <string name="sub_dialog_add">添加</string>
+    <string name="sub_dialog_cancel">取消</string>
+    <string name="sub_dialog_ok">知道了</string>
+    <string name="sub_custom_name_hint">名称（可留空）</string>
+    <string name="sub_custom_url_hint">订阅地址，例如 https://…/cn.list</string>
+    <string name="sub_url_invalid">订阅地址需以 http:// 或 https:// 开头</string>
+    <string name="sub_already_exists">该订阅已存在</string>
+    <string name="sub_result_title">刷新结果</string>
+    <string name="sub_result_ok">导入 %1$d 条网段，丢弃 %2$d 条非 IP 规则</string>
+    <string name="sub_result_fail">失败：%1$s</string>
+    <string name="sub_enabled_toast">已启用 %1$s，下次建立代理连接时生效</string>
+    <string name="sub_disabled_toast">已停用 %1$s</string>
+    <string name="sub_action_toast">%1$s 已切换为「%2$s」</string>
+    <string name="sub_delete_title">删除订阅</string>
+    <string name="sub_delete_msg">确定删除「%1$s」及其本地规则文件？</string>
+    <string name="sub_deleted">已删除 %1$s</string>
+    <string name="sub_stat_ok">%1$d 条网段 · 更新于 %2$s</string>
+    <string name="sub_stat_not_downloaded">尚未下载，点「刷新」拉取</string>
+    <string name="sub_stat_error">下载失败：%1$s</string>
 </resources>

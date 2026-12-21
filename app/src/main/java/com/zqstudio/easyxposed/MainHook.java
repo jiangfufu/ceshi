@@ -68,7 +68,27 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     private static final String RULE_DIRECT =
             com.zqstudio.easyxposed.utils.ConfigStore.RULE_DIRECT;
 
+    // 在线规则组订阅（已启用的订阅元数据 + 内容文件）
+    private static final Uri SUBS_URI =
+            Uri.parse(com.zqstudio.easyxposed.utils.ConfigStore.CONTENT_URI_SUBS);
+    private static final String COLUMN_SUB_ID =
+            com.zqstudio.easyxposed.utils.ConfigStore.COLUMN_SUB_ID;
+    private static final String COLUMN_SUB_ACTION =
+            com.zqstudio.easyxposed.utils.ConfigStore.COLUMN_SUB_ACTION;
+    private static final String COLUMN_SUB_MTIME =
+            com.zqstudio.easyxposed.utils.ConfigStore.COLUMN_SUB_MTIME;
+    private static final String SUB_FILE_PREFIX =
+            com.zqstudio.easyxposed.utils.ConfigStore.CONTENT_URI_SUB_FILE_PREFIX;
+    private static final String SHADOW_SUBS_PATH =
+            com.zqstudio.easyxposed.utils.ConfigStore.SHADOW_SUBS_PATH;
+
     private static final boolean BLOCK_IPV6 = true;
+
+    /**
+     * 单次 establish() 允许下发的排除路由上限。
+     * 超限时只下发前 N 条并打日志：未排除的网段仍然走代理（与默认行为一致，安全方向）。
+     */
+    private static final int MAX_EXCLUDE_ROUTES = 60000;
 
     private static final String[] PRIVATE_ROUTES = {
             "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
@@ -104,6 +124,28 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
      * 每次 establish() 前从模块 ContentProvider 重新读取，保证规则变更在下次建隧道时生效。
      */
     private volatile Set<String> cachedRules = Collections.emptySet();
+
+    /**
+     * 进程内已启用的订阅缓存。每次 establish() 前从模块 ContentProvider 重新读取。
+     */
+    private volatile List<SubRef> cachedSubs = Collections.emptyList();
+
+    /** 一条已启用的订阅引用（不含内容，内容按需读取并按 mtime 缓存）。 */
+    private static final class SubRef {
+        final String id;
+        final String action;
+        final long mtime;
+
+        SubRef(String id, String action, long mtime) {
+            this.id = id;
+            this.action = action;
+            this.mtime = mtime;
+        }
+    }
+
+    /** 订阅解析结果缓存：订阅 ID → (mtime, 已合并的 Route 列表)。 */
+    private final java.util.HashMap<String, Object[]> subRouteCache =
+            new java.util.HashMap<String, Object[]>();
 
     /** 内置直连网段（私网/本地）解析后的缓存，不含用户规则。 */
     private List<Route> baseRoutesCache;
@@ -359,6 +401,144 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
         return new String[]{action, cidr};
     }
 
+    // ---------------------------------------------------------------- 在线规则组订阅读取
+
+    /** 每次 establish() 前重读已启用的订阅元数据。 */
+    private void refreshSubsFromProvider() {
+        List<SubRef> fromProvider = querySubsFromProvider();
+        if (fromProvider != null) {
+            cachedSubs = Collections.unmodifiableList(fromProvider);
+            StringBuilder sb = new StringBuilder();
+            for (SubRef s : fromProvider) {
+                sb.append(s.id).append('(').append(s.action).append(") ");
+            }
+            XposedBridge.log(TAG + "从配置 Provider 加载规则组订阅: " + fromProvider.size()
+                    + " 个 " + sb);
+            return;
+        }
+        if (cachedSubs.isEmpty()) {
+            cachedSubs = Collections.unmodifiableList(readShadowSubs());
+        }
+    }
+
+    private List<SubRef> querySubsFromProvider() {
+        Context ctx = appContext;
+        if (ctx == null) return null;
+        Cursor cursor = null;
+        try {
+            cursor = ctx.getContentResolver().query(SUBS_URI, new String[]{
+                    COLUMN_SUB_ID, COLUMN_SUB_ACTION, COLUMN_SUB_MTIME
+            }, null, null, null);
+            if (cursor == null) return null;
+            List<SubRef> result = new ArrayList<SubRef>();
+            while (cursor.moveToNext()) {
+                String id = cursor.getString(0);
+                String action = cursor.getString(1);
+                long mtime = cursor.getLong(2);
+                if (id == null || id.trim().isEmpty()) continue;
+                if (!RULE_PROXY.equals(action) && !RULE_DIRECT.equals(action)) {
+                    action = RULE_DIRECT;
+                }
+                result.add(new SubRef(id.trim(), action, mtime));
+            }
+            return result;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "读取规则组订阅 Provider 失败: " + t);
+            return null;
+        } finally {
+            if (cursor != null) {
+                try { cursor.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    /** Provider 不可用时的兜底：影子文件每行为 "id|action|mtime"。 */
+    private List<SubRef> readShadowSubs() {
+        File f = new File(SHADOW_SUBS_PATH);
+        if (!f.exists()) return Collections.emptyList();
+        List<SubRef> out = new ArrayList<SubRef>();
+        BufferedReader br = null;
+        try {
+            br = new BufferedReader(new FileReader(f));
+            String line;
+            while ((line = br.readLine()) != null) {
+                String[] parts = line.trim().split("\\|");
+                if (parts.length < 2 || parts[0].isEmpty()) continue;
+                String action = RULE_PROXY.equals(parts[1]) ? RULE_PROXY : RULE_DIRECT;
+                long mtime = 0L;
+                if (parts.length >= 3) {
+                    try { mtime = Long.parseLong(parts[2]); } catch (Throwable ignored) {}
+                }
+                out.add(new SubRef(parts[0], action, mtime));
+            }
+            XposedBridge.log(TAG + "从影子文件加载规则组订阅: " + out.size() + " 个");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "读取影子规则组订阅失败: " + t);
+        } finally {
+            if (br != null) {
+                try { br.close(); } catch (Throwable ignored) {}
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 读取并解析某个订阅的网段，结果按 mtime 缓存。
+     * 内容通过 ConfigProvider 的 openFile 流式读取，避免上万条塞进 Cursor。
+     * 解析失败返回空列表，不影响其它规则。
+     */
+    @SuppressWarnings("unchecked")
+    private synchronized List<Route> subRoutes(SubRef sub) {
+        Object[] cached = subRouteCache.get(sub.id);
+        if (cached != null && cached[0] instanceof Long && (Long) cached[0] == sub.mtime) {
+            return (List<Route>) cached[1];
+        }
+
+        List<String> lines = readSubLines(sub.id);
+        List<Route> parsed = new ArrayList<Route>();
+        if (lines != null) {
+            for (String s : lines) {
+                Route r = parse(s);
+                if (r != null) parsed.add(r);
+            }
+        }
+        List<Route> merged = merge(parsed);
+        XposedBridge.log(TAG + "加载规则组订阅 " + sub.id + ": "
+                + (lines == null ? 0 : lines.size()) + " 条，合并后 " + merged.size() + " 条");
+        subRouteCache.put(sub.id, new Object[]{sub.mtime, merged});
+        return merged;
+    }
+
+    /** 通过 ConfigProvider 以只读文件流读取订阅内容；读不到返回 null。 */
+    private List<String> readSubLines(String subId) {
+        Context ctx = appContext;
+        if (ctx == null) return null;
+        java.io.InputStream in = null;
+        BufferedReader br = null;
+        try {
+            in = ctx.getContentResolver().openInputStream(Uri.parse(SUB_FILE_PREFIX + subId));
+            if (in == null) return null;
+            br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
+            List<String> out = new ArrayList<String>();
+            String line;
+            while ((line = br.readLine()) != null) {
+                line = line.trim();
+                if (!line.isEmpty() && !line.startsWith("#")) out.add(line);
+            }
+            return out;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "读取规则组内容失败 " + subId + ": " + t);
+            return null;
+        } finally {
+            if (br != null) {
+                try { br.close(); } catch (Throwable ignored) {}
+            }
+            if (in != null) {
+                try { in.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- 入口
 
     @Override
@@ -506,6 +686,8 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
                             refreshExcludedFromProvider();
                             // 2.1 读取最新 IP/CIDR 规则（proxy 强制代理 / direct 强制直连）
                             refreshRulesFromProvider();
+                            // 2.2 读取最新已启用的在线规则组订阅
+                            refreshSubsFromProvider();
                             Set<String> excluded = getExcludedPackages();
                             int excludedOk = 0;
                             for (String pkg : excluded) {
@@ -560,6 +742,7 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
                             appContext = (Context) param.thisObject;
                             refreshExcludedFromProvider();
                             refreshRulesFromProvider();
+                            refreshSubsFromProvider();
                         }
                     });
         } catch (Throwable t) {
@@ -581,6 +764,12 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
         if (list.isEmpty()) {
             XposedBridge.log(TAG + "没有可用的排除路由表，全部走 VPN");
             return;
+        }
+
+        if (list.size() > MAX_EXCLUDE_ROUTES) {
+            XposedBridge.log(TAG + "排除路由 " + list.size() + " 条超过上限 " + MAX_EXCLUDE_ROUTES
+                    + "，仅下发前 " + MAX_EXCLUDE_ROUTES + " 条；其余网段仍走代理");
+            list = list.subList(0, MAX_EXCLUDE_ROUTES);
         }
 
         long startMs = System.currentTimeMillis();
@@ -690,22 +879,42 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     /**
      * 计算本次建隧道要下发的排除路由表（= 直连网段）。
      *
-     * 组成：
-     * 1. 内置私网/本地段 + cn_routes.txt 国内网段（baseRoutes）；
-     * 2. 用户 direct 规则：加入排除表，强制直连；
-     * 3. 内置 FORCE_PROXY_OVERRIDE + 用户 proxy 规则：从排除表中扣除，强制走代理。
-     *
-     * 用户 proxy 规则优先级高于 direct 规则（同一 CIDR 在规则页只保留一条）。
+     * 分层优先级（后者覆盖前者）：
+     * 1. 内置私网/本地段 + cn_routes.txt（baseRoutes）；
+     * 2. 已启用的 direct 订阅（如国内网段、私有地址）；
+     * 3. 扣除内置 FORCE_PROXY_OVERRIDE + 已启用的 proxy 订阅（如 Google、Telegram）;
+     * 4. 再叠加用户在规则页手写的 direct / proxy 规则 —— 用户规则优先级最高。
      */
     private List<Route> buildExcludeRoutes() {
         List<Route> base = new ArrayList<>(baseRoutes());
 
-        List<Route> proxyOverrides = new ArrayList<>();
-        for (String cidr : FORCE_PROXY_OVERRIDE) {
-            Route r = parse(cidr);
-            if (r != null) proxyOverrides.add(r);
+        // 2. 订阅中的 direct 组
+        int subDirect = 0;
+        List<Route> subProxy = new ArrayList<>();
+        for (SubRef sub : cachedSubs) {
+            List<Route> rs = subRoutes(sub);
+            if (rs.isEmpty()) continue;
+            if (RULE_DIRECT.equals(sub.action)) {
+                base.addAll(rs);
+                subDirect += rs.size();
+            } else {
+                subProxy.addAll(rs);
+            }
         }
 
+        // 3. 强制代理：先扣内置 override，再扣订阅 proxy 组
+        List<Route> builtinProxy = new ArrayList<>();
+        for (String cidr : FORCE_PROXY_OVERRIDE) {
+            Route r = parse(cidr);
+            if (r != null) builtinProxy.add(r);
+        }
+        builtinProxy.addAll(subProxy);
+
+        List<Route> afterBuiltin = applyForceProxyOverrides(merge(base), builtinProxy);
+
+        // 4. 用户规则：direct 追加、proxy 扣除，优先级最高
+        List<Route> withUserDirect = new ArrayList<>(afterBuiltin);
+        List<Route> userProxy = new ArrayList<>();
         int directCount = 0;
         int proxyCount = 0;
         int invalidCount = 0;
@@ -721,21 +930,21 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
                 continue;
             }
             if (RULE_PROXY.equals(parts[0])) {
-                proxyOverrides.add(r);
+                userProxy.add(r);
                 proxyCount++;
             } else if (RULE_DIRECT.equals(parts[0])) {
-                base.add(r);
+                withUserDirect.add(r);
                 directCount++;
             } else {
                 invalidCount++;
             }
         }
 
-        List<Route> merged = merge(base);
-        List<Route> out = applyForceProxyOverrides(merged, proxyOverrides);
+        List<Route> out = applyForceProxyOverrides(merge(withUserDirect), userProxy);
 
-        XposedBridge.log(TAG + "应用 IP 规则: 强制直连 " + directCount + " 条，强制代理 " + proxyCount
-                + " 条，忽略 " + invalidCount + " 条；排除路由共 " + out.size() + " 条");
+        XposedBridge.log(TAG + "应用 IP 规则: 订阅直连 " + subDirect + " 条，订阅代理 "
+                + subProxy.size() + " 条；用户强制直连 " + directCount + " 条，强制代理 "
+                + proxyCount + " 条，忽略 " + invalidCount + " 条；排除路由共 " + out.size() + " 条");
         return out;
     }
 
@@ -767,33 +976,52 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
         if (sub.isEmpty()) return base;
 
         final int bits = bytes * 8;
+        // 两边都已合并为互不重叠、按起点升序的区间，可用单趟扫描做区间减法，
+        // 避免 O(|base| × |sub|) 在内置规则组（数万条）下超时。
         List<BigInteger[]> cur = toMergedRanges(base, bits);
         List<BigInteger[]> cuts = toMergedRanges(sub, bits);
 
-        for (BigInteger[] cut : cuts) {
-            List<BigInteger[]> next = new ArrayList<>();
-            for (BigInteger[] seg : cur) {
-                if (cut[1].compareTo(seg[0]) < 0 || cut[0].compareTo(seg[1]) > 0) {
-                    next.add(seg);
-                    continue;
-                }
-                if (cut[0].compareTo(seg[0]) > 0) {
-                    next.add(new BigInteger[]{seg[0], cut[0].subtract(BigInteger.ONE)});
-                }
-                if (cut[1].compareTo(seg[1]) < 0) {
-                    next.add(new BigInteger[]{cut[1].add(BigInteger.ONE), seg[1]});
-                }
+        List<BigInteger[]> out = new ArrayList<BigInteger[]>();
+        int j = 0;
+        for (BigInteger[] seg : cur) {
+            BigInteger start = seg[0];
+            BigInteger end = seg[1];
+            // 跳过完全落在 seg 之前的 cut
+            while (j < cuts.size() && cuts.get(j)[1].compareTo(start) < 0) {
+                j++;
             }
-            cur = next;
+            int k = j;
+            boolean emptied = false;
+            while (k < cuts.size() && cuts.get(k)[0].compareTo(end) <= 0) {
+                BigInteger cutStart = cuts.get(k)[0];
+                BigInteger cutEnd = cuts.get(k)[1];
+                if (cutStart.compareTo(start) > 0) {
+                    out.add(new BigInteger[]{start, cutStart.subtract(BigInteger.ONE)});
+                }
+                if (cutEnd.compareTo(end) >= 0) {
+                    emptied = true;
+                    break;
+                }
+                start = cutEnd.add(BigInteger.ONE);
+                k++;
+            }
+            if (!emptied && start.compareTo(end) <= 0) {
+                out.add(new BigInteger[]{start, end});
+            }
         }
-        return rangesToRoutes(cur, bytes);
+        return rangesToRoutes(out, bytes);
     }
 
     private List<String> readAssetLines() {
+        return readAssetLines(ASSET_ROUTES);
+    }
+
+    /** 读取模块 APK 内指定 assets 路径的文本行；读不到返回 null。 */
+    private List<String> readAssetLines(String assetPath) {
         String path = modulePath;
         if (path == null) return null;
         try (ZipFile zf = new ZipFile(path)) {
-            ZipEntry e = zf.getEntry(ASSET_ROUTES);
+            ZipEntry e = zf.getEntry(assetPath);
             if (e == null) return null;
             List<String> out = new ArrayList<>();
             try (BufferedReader br = new BufferedReader(
@@ -806,7 +1034,7 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
             }
             return out;
         } catch (Throwable t) {
-            XposedBridge.log(TAG + "读取 " + ASSET_ROUTES + " 失败: " + t);
+            XposedBridge.log(TAG + "读取 " + assetPath + " 失败: " + t);
             return null;
         }
     }
