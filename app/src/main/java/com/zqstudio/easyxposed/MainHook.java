@@ -15,7 +15,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.ZipEntry;
@@ -24,13 +26,14 @@ import java.util.zip.ZipFile;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.IXposedHookZygoteInit;
 import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XSharedPreferences;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
  * 改进版 ForceGlobal Hook：
- * 1. 强制全局应用代理（自排除防回环）。
+ * 1. 强制全局应用代理（自排除防回环 + 支持界面实时排除指定 App）。
  * 2. 支持屏蔽 IPv6（解决 Google Play 等应用因节点 IPv6 丢包导致的漫长等待超时）。
  * 3. 从 cn_routes.txt 剔除 Google 国内 CDN 网段，强制其走 VPN 防止运营商 QoS 限速。
  * 4. 精确网段抠洞（不因单个 DNS IP 跳过整个 /8 大网段）+ 默认路由兜底。
@@ -40,23 +43,19 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     private static final String TAG = "[ForceGlobal] ";
     private static final String ASSET_ROUTES = "assets/cn_routes.txt";
 
-    /**
-     * 开关：是否屏蔽 IPv6（拦截 IPv6 地址/路由/DNS）。
-     * 大多数机场或自建节点 IPv6 路由不完善，开启此项可显著改善 Google Play 起速慢的问题。
-     */
+    // 与 MainActivity 保持一致
+    private static final String MODULE_PACKAGE = "com.zqstudio.easyxposed";
+    private static final String PREF_NAME = "proxy_exclude_config";
+    private static final String KEY_EXCLUDED = "excluded_packages";
+
     private static final boolean BLOCK_IPV6 = true;
 
-    /** 局域网 / 私有地址，始终排除（直连） */
     private static final String[] PRIVATE_ROUTES = {
             "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
             "127.0.0.0/8", "169.254.0.0/16",
             "fc00::/7", "fe80::/10"
     };
 
-    /**
-     * Google 位于国内的常见 CDN / 缓存网段（如 gvt1 / xn--ngstr-lra8j.com）。
-     * 这些网段虽然在 cn_routes 里，但必须强制走 VPN，否则国内运营商直连极易卡死或限速。
-     */
     private static final String[] FORCE_PROXY_OVERRIDE = {
             "203.208.32.0/19",
             "114.250.64.0/18",
@@ -70,7 +69,10 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     private static final AtomicBoolean HOOKED = new AtomicBoolean(false);
     private volatile String modulePath;
     private volatile String selfPackage;
-    private List<Route> routes; // 懒加载，受 this 锁保护
+    private List<Route> routes;
+    private volatile XSharedPreferences prefs;
+    private volatile long lastPrefReloadMs = 0L;
+    private volatile Set<String> cachedExcluded = Collections.emptySet();
 
     private static final class Route {
         final InetAddress addr;
@@ -102,7 +104,6 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
         }
     }
 
-    /** 每个 Builder 独立的状态记录 */
     private static final class State {
         private final List<InetAddress> protectedIps = new ArrayList<>();
         private boolean hasDefaultV4Route = false;
@@ -160,11 +161,45 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
         }
     }
 
+    // ---------------------------------------------------------------- 配置读取
+
+    private Set<String> getExcludedPackages() {
+        long now = System.currentTimeMillis();
+        if (now - lastPrefReloadMs < 1500L) {
+            return cachedExcluded;
+        }
+        synchronized (this) {
+            if (now - lastPrefReloadMs < 1500L) {
+                return cachedExcluded;
+            }
+            try {
+                if (prefs == null) {
+                    prefs = new XSharedPreferences(MODULE_PACKAGE, PREF_NAME);
+                }
+                prefs.makeWorldReadable();
+                prefs.reload();
+                Set<String> raw = prefs.getStringSet(KEY_EXCLUDED, null);
+                cachedExcluded = raw == null
+                        ? Collections.emptySet()
+                        : Collections.unmodifiableSet(new HashSet<>(raw));
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "读取排除列表失败: " + t);
+            }
+            lastPrefReloadMs = now;
+            return cachedExcluded;
+        }
+    }
+
     // ---------------------------------------------------------------- 入口
 
     @Override
     public void initZygote(StartupParam startupParam) {
         modulePath = startupParam.modulePath;
+        try {
+            prefs = new XSharedPreferences(MODULE_PACKAGE, PREF_NAME);
+            prefs.makeWorldReadable();
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override
@@ -181,7 +216,6 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
 
     // ---------------------------------------------------------------- hooks
 
-    /** 吞掉白名单限制 = 全局应用 */
     private void hookAllowedApplication() {
         try {
             XposedHelpers.findAndHookMethod(VpnService.Builder.class, "addAllowedApplication",
@@ -196,7 +230,7 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
         }
     }
 
-    /** 吞掉其他应用排除，仅保留对 VPN 自身的排除 */
+    /** 保留对 VPN 自身及用户在界面中勾选排除 App 的放行，其余拦截 */
     private void hookDisallowedApplication() {
         try {
             XposedHelpers.findAndHookMethod(VpnService.Builder.class, "addDisallowedApplication",
@@ -204,7 +238,9 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
                             String pkg = (String) param.args[0];
-                            if (pkg != null && pkg.equals(selfPackage)) return;
+                            if (pkg == null) return;
+                            if (pkg.equals(selfPackage)) return;
+                            if (getExcludedPackages().contains(pkg)) return;
                             param.setResult(param.thisObject);
                         }
                     });
@@ -213,7 +249,6 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
         }
     }
 
-    /** 记录 TUN 地址与 DNS；若开启 BLOCK_IPV6 则直接丢弃 IPv6 配置 */
     private void hookLocalAddressesAndDns() {
         XC_MethodHook hook = new XC_MethodHook() {
             @Override
@@ -223,7 +258,7 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
                 if (a == null) return;
 
                 if (BLOCK_IPV6 && a instanceof Inet6Address) {
-                    param.setResult(param.thisObject); // 屏蔽 IPv6 地址/DNS
+                    param.setResult(param.thisObject);
                     return;
                 }
                 stateOf((VpnService.Builder) param.thisObject).addProtectedIp(a);
@@ -237,7 +272,6 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
         }
     }
 
-    /** 监测并拦截 addRoute，记录默认路由状态并按需屏蔽 IPv6 */
     private void hookRoute() {
         XC_MethodHook routeHook = new XC_MethodHook() {
             @Override
@@ -258,13 +292,12 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
                 if (addr == null || prefixLen < 0) return;
 
                 if (BLOCK_IPV6 && addr instanceof Inet6Address) {
-                    param.setResult(param.thisObject); // 屏蔽 IPv6 路由
+                    param.setResult(param.thisObject);
                     return;
                 }
 
                 State st = stateOf((VpnService.Builder) param.thisObject);
                 st.recordRoute(addr, prefixLen);
-                // 如果是针对单 IP 的特殊路由（如 Fake-IP 或内部 DNS），也纳入保护避免被误排除
                 if (prefixLen == addr.getAddress().length * 8) {
                     st.addProtectedIp(addr);
                 }
@@ -297,7 +330,23 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
                                 }
                             }
 
-                            // 2. 确保全量默认路由存在（防止部分分流模式 App 没加 0.0.0.0/0 导致 excludeRoute 失效）
+                            // 2. 应用用户在界面勾选的排除列表（每次建连前重载最新配置）
+                            Set<String> excluded = getExcludedPackages();
+                            int excludedOk = 0;
+                            for (String pkg : excluded) {
+                                if (pkg == null || pkg.isEmpty() || pkg.equals(me)) continue;
+                                try {
+                                    builder.addDisallowedApplication(pkg);
+                                    excludedOk++;
+                                } catch (Throwable t) {
+                                    XposedBridge.log(TAG + "排除应用失败 " + pkg + ": " + t);
+                                }
+                            }
+                            if (excludedOk > 0) {
+                                XposedBridge.log(TAG + "已排除 " + excludedOk + " 个应用不走代理");
+                            }
+
+                            // 3. 确保全量默认路由存在
                             try {
                                 if (st.needDefaultV4()) {
                                     builder.addRoute("0.0.0.0", 0);
@@ -311,7 +360,7 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
                                 XposedBridge.log(TAG + "补全默认路由失败: " + t);
                             }
 
-                            // 3. 排除直连网段
+                            // 4. 排除直连网段
                             excludeRoutes(builder, st);
                         }
                     });
@@ -320,7 +369,7 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
         }
     }
 
-    // ---------------------------------------------------------------- 路由与抠洞
+    // ---------------------------------------------------------------- 路由与抠洞（保持不变）
 
     @SuppressLint("NewApi")
     private void excludeRoutes(VpnService.Builder builder, State st) {
@@ -342,9 +391,8 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
         for (Route r : list) {
             if (BLOCK_IPV6 && r.isV6()) continue;
 
-            // 将包含 TUN/DNS 的网段精确抠洞拆分，而不是直接整段跳过
             List<Route> safeSegments = subtractProtected(r, protectedIps);
-            if (safeSegments.size() > 1 || (safeSegments.isEmpty())) {
+            if (safeSegments.size() > 1 || safeSegments.isEmpty()) {
                 splitCount++;
             }
 
@@ -366,7 +414,6 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
                 + " 处，失败: " + failed + "，耗时: " + cost + "ms");
     }
 
-    /** 从网段 r 中剔除掉所有本地保留 IP（TUN/DNS），返回剩余的安全子网段 */
     private static List<Route> subtractProtected(Route r, List<InetAddress> locals) {
         List<Route> current = Collections.singletonList(r);
         for (InetAddress target : locals) {
@@ -386,7 +433,7 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
 
     private static void splitAndExclude(Route seg, InetAddress target, List<Route> out) {
         int maxBits = seg.addr.getAddress().length * 8;
-        if (seg.len >= maxBits) return; // 已精确到单 IP，丢弃
+        if (seg.len >= maxBits) return;
 
         byte[] base = seg.addr.getAddress();
         byte[] tgt = target.getAddress();
@@ -432,10 +479,7 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
             if (r != null) parsed.add(r);
         }
 
-        // 先合并所有排除网段
         List<Route> merged = merge(parsed);
-
-        // 再从合并后的网段中扣除强制走代理的网段（如 Google 国内 CDN）
         List<Route> finalRoutes = applyForceProxyOverrides(merged);
 
         if (hasAsset) {
@@ -446,7 +490,6 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
         return routes;
     }
 
-    /** 将 FORCE_PROXY_OVERRIDE 中的网段从直连排除列表中扣除（使其强制走 VPN） */
     private static List<Route> applyForceProxyOverrides(List<Route> baseRoutes) {
         List<Route> overrides = new ArrayList<>();
         for (String cidr : FORCE_PROXY_OVERRIDE) {
@@ -455,7 +498,6 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
         }
         if (overrides.isEmpty()) return baseRoutes;
 
-        // 利用 BigInteger 区间差集精确扣除网段
         List<Route> v4Base = new ArrayList<>();
         List<Route> v6Base = new ArrayList<>();
         for (Route r : baseRoutes) {
@@ -487,16 +529,13 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
         for (BigInteger[] cut : cuts) {
             List<BigInteger[]> next = new ArrayList<>();
             for (BigInteger[] seg : cur) {
-                // 无交集
                 if (cut[1].compareTo(seg[0]) < 0 || cut[0].compareTo(seg[1]) > 0) {
                     next.add(seg);
                     continue;
                 }
-                // 左侧剩余
                 if (cut[0].compareTo(seg[0]) > 0) {
                     next.add(new BigInteger[]{seg[0], cut[0].subtract(BigInteger.ONE)});
                 }
-                // 右侧剩余
                 if (cut[1].compareTo(seg[1]) < 0) {
                     next.add(new BigInteger[]{cut[1].add(BigInteger.ONE), seg[1]});
                 }
@@ -552,8 +591,6 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
         }
         return null;
     }
-
-    // ---------------------------------------------------------------- 区间与 CIDR 转换
 
     private static List<Route> merge(List<Route> in) {
         List<Route> v4 = new ArrayList<>();
