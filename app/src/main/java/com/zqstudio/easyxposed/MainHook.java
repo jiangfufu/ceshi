@@ -12,6 +12,7 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
 import java.io.InputStreamReader;
+import java.lang.reflect.Constructor;
 import java.math.BigInteger;
 import java.net.Inet6Address;
 import java.net.InetAddress;
@@ -20,8 +21,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -92,7 +95,9 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
 
     private static final String[] PRIVATE_ROUTES = {
             "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
-            "127.0.0.0/8", "169.254.0.0/16",
+            // 127.0.0.0/8 不再下发：Android 17 的 IpPrefix/excludeRoute 会抛
+            // IllegalArgumentException: Bad address；loopback 本就不经过 VPN。
+            "169.254.0.0/16",
             "fc00::/7", "fe80::/10"
     };
 
@@ -430,11 +435,20 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
                     COLUMN_SUB_ID, COLUMN_SUB_ACTION, COLUMN_SUB_MTIME
             }, null, null, null);
             if (cursor == null) return null;
+            int idxId = cursor.getColumnIndex(COLUMN_SUB_ID);
+            int idxAction = cursor.getColumnIndex(COLUMN_SUB_ACTION);
+            int idxMtime = cursor.getColumnIndex(COLUMN_SUB_MTIME);
+            if (idxId < 0 || idxAction < 0 || idxMtime < 0) {
+                XposedBridge.log(TAG + "订阅 Provider 缺少列: id=" + idxId
+                        + " action=" + idxAction + " mtime=" + idxMtime
+                        + "，cols=" + Arrays.toString(cursor.getColumnNames()));
+                return null;
+            }
             List<SubRef> result = new ArrayList<SubRef>();
             while (cursor.moveToNext()) {
-                String id = cursor.getString(0);
-                String action = cursor.getString(1);
-                long mtime = cursor.getLong(2);
+                String id = cursor.getString(idxId);
+                String action = cursor.getString(idxAction);
+                long mtime = cursor.getLong(idxMtime);
                 if (id == null || id.trim().isEmpty()) continue;
                 if (!RULE_PROXY.equals(action) && !RULE_DIRECT.equals(action)) {
                     action = RULE_DIRECT;
@@ -774,7 +788,8 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
 
         long startMs = System.currentTimeMillis();
         List<InetAddress> protectedIps = st.getProtectedIpsSnapshot();
-        int ok = 0, splitCount = 0, failed = 0;
+        List<IpPrefix> prefixes = new ArrayList<>(list.size());
+        int splitCount = 0, failed = 0;
 
         for (Route r : list) {
             if (BLOCK_IPV6 && r.isV6()) continue;
@@ -786,20 +801,123 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
 
             for (Route seg : safeSegments) {
                 try {
-                    builder.excludeRoute(new IpPrefix(seg.addr, seg.len));
-                    ok++;
+                    prefixes.add(new IpPrefix(seg.addr, seg.len));
                 } catch (Throwable e) {
                     if (failed++ == 0) {
-                        XposedBridge.log(TAG + "排除路由失败(仅记录首个): "
+                        XposedBridge.log(TAG + "排除路由构造失败(仅记录首个): "
                                 + seg.addr.getHostAddress() + "/" + seg.len + " -> " + e);
                     }
                 }
             }
         }
 
+        long prepareMs = System.currentTimeMillis() - startMs;
+        long injectStart = System.currentTimeMillis();
+        int ok = 0;
+        // 优先反射批量写入 mRoutes（O(N)）；失败则回退官方 excludeRoute（O(N²) 查重）
+        boolean batchOk = injectExcludeRoutesBatch(builder, prefixes);
+        if (batchOk) {
+            ok = prefixes.size();
+        } else {
+            for (IpPrefix p : prefixes) {
+                try {
+                    builder.excludeRoute(p);
+                    ok++;
+                } catch (Throwable e) {
+                    if (failed++ == 0) {
+                        XposedBridge.log(TAG + "排除路由失败(仅记录首个): "
+                                + p.getAddress().getHostAddress() + "/" + p.getPrefixLength()
+                                + " -> " + e);
+                    }
+                }
+            }
+        }
+        long injectMs = System.currentTimeMillis() - injectStart;
+
         long cost = System.currentTimeMillis() - startMs;
         XposedBridge.log(TAG + "排除路由完成，下发: " + ok + " 条，触发抠洞拆分: " + splitCount
-                + " 处，失败: " + failed + "，耗时: " + cost + "ms");
+                + " 处，失败: " + failed + "，批量注入: " + (batchOk ? "是" : "否")
+                + "，耗时: " + cost + "ms（准备 " + prepareMs + "ms + 写入 " + injectMs + "ms）");
+    }
+
+    /**
+     * 反射把排除路由批量写入 VpnService.Builder.mRoutes，绕过 AOSP addRoute() 内部的
+     * findRouteIndexByDestination() 线性查重（每加一条扫全表，N 条为 O(N²)）。
+     *
+     * 先完整构造 RouteInfo 批次再改动 mRoutes；任何异常都返回 false，由调用方回退到
+     * builder.excludeRoute() 逐条写入。同 destination 的已有路由按 addRoute 语义覆盖。
+     */
+    @SuppressWarnings("unchecked")
+    private boolean injectExcludeRoutesBatch(VpnService.Builder builder, List<IpPrefix> prefixes) {
+        if (prefixes.isEmpty()) return true;
+        try {
+            Object raw = XposedHelpers.getObjectField(builder, "mRoutes");
+            if (!(raw instanceof List)) {
+                XposedBridge.log(TAG + "反射批量注入: mRoutes 不是 List -> " + raw);
+                return false;
+            }
+            List<Object> routes = (List<Object>) raw;
+
+            Class<?> routeInfoCls = Class.forName("android.net.RouteInfo");
+            int rtnThrow = 9;
+            try {
+                rtnThrow = XposedHelpers.getStaticIntField(routeInfoCls, "RTN_THROW");
+            } catch (Throwable ignored) {
+            }
+
+            Constructor<?> fourArg = null, twoArg = null;
+            for (Constructor<?> c : routeInfoCls.getDeclaredConstructors()) {
+                Class<?>[] ps = c.getParameterTypes();
+                if (ps.length == 4 && ps[0] == IpPrefix.class && ps[1] == InetAddress.class
+                        && ps[2] == String.class && ps[3] == int.class) {
+                    fourArg = c;
+                } else if (ps.length == 2 && ps[0] == IpPrefix.class && ps[1] == int.class) {
+                    twoArg = c;
+                }
+            }
+            if (fourArg == null && twoArg == null) {
+                XposedBridge.log(TAG + "反射批量注入: RouteInfo 无可用构造器");
+                return false;
+            }
+            if (fourArg != null) fourArg.setAccessible(true);
+            if (twoArg != null) twoArg.setAccessible(true);
+
+            // 先构造完整批次：这一步失败时 mRoutes 尚未被改动
+            List<Object> batch = new ArrayList<>(prefixes.size());
+            for (IpPrefix p : prefixes) {
+                Object ri = (fourArg != null)
+                        ? fourArg.newInstance(p, null, null, rtnThrow)
+                        : twoArg.newInstance(p, rtnThrow);
+                batch.add(ri);
+            }
+
+            // 模拟 addRoute() 的同 destination 覆盖语义，避免 mRoutes 出现重复前缀
+            Map<IpPrefix, Integer> existing = new HashMap<>();
+            for (int i = 0; i < routes.size(); i++) {
+                Object old = routes.get(i);
+                if (old == null) continue;
+                try {
+                    Object dest = XposedHelpers.callMethod(old, "getDestination");
+                    if (dest instanceof IpPrefix) existing.put((IpPrefix) dest, i);
+                } catch (Throwable ignored) {
+                }
+            }
+
+            List<Object> append = new ArrayList<>(batch.size());
+            for (int i = 0; i < batch.size(); i++) {
+                Integer idx = existing.get(prefixes.get(i));
+                if (idx != null) {
+                    routes.set(idx, batch.get(i));
+                } else {
+                    append.add(batch.get(i));
+                }
+            }
+            routes.addAll(append);
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "反射批量注入 mRoutes 失败，回退 excludeRoute: " + t);
+            return false;
+        }
     }
 
     private static List<Route> subtractProtected(Route r, List<InetAddress> locals) {
@@ -1045,12 +1163,28 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
             if (slash <= 0) return null;
             InetAddress a = toAddress(cidr.substring(0, slash));
             if (a == null) return null;
+            // loopback 网段（127.0.0.0/8、::1）在 Android 17 上会被 IpPrefix/excludeRoute
+            // 以 IllegalArgumentException: Bad address 拒绝，这里统一提前丢弃。
+            if (isLoopbackRange(a)) return null;
             int len = Integer.parseInt(cidr.substring(slash + 1).trim());
             if (len < 0 || len > a.getAddress().length * 8) return null;
             return new Route(a, len);
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    /** 判断地址是否属于 loopback 段：IPv4 127.0.0.0/8，IPv6 ::1。 */
+    private static boolean isLoopbackRange(InetAddress a) {
+        byte[] b = a.getAddress();
+        if (b.length == 4) return (b[0] & 0xFF) == 127;
+        if (b.length == 16) {
+            for (int i = 0; i < 15; i++) {
+                if (b[i] != 0) return false;
+            }
+            return b[15] == 1;
+        }
+        return false;
     }
 
     private static InetAddress toAddress(Object o) {
