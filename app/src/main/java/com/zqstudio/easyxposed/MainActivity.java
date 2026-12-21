@@ -12,12 +12,12 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
 import android.widget.Button;
-import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.ListView;
 import android.widget.TextView;
-import android.widget.Toast;
+
+import androidx.appcompat.widget.SwitchCompat;
 
 import com.zqstudio.easyxposed.utils.ConfigStore;
 
@@ -40,6 +40,7 @@ public class MainActivity extends Activity {
     private Set<String> excludedPackages = new HashSet<>();
     private AppAdapter adapter;
     private TextView tvCount;
+    private TextView tvTotal;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -51,6 +52,7 @@ public class MainActivity extends Activity {
         EditText etSearch = findViewById(R.id.et_search);
         ListView lvApps = findViewById(R.id.lv_apps);
         tvCount = findViewById(R.id.tv_count);
+        tvTotal = findViewById(R.id.tv_total);
         Button btnSelectAll = findViewById(R.id.btn_select_all);
         Button btnClear = findViewById(R.id.btn_clear);
 
@@ -119,6 +121,7 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 allApps.clear();
                 allApps.addAll(tempList);
+                tvTotal.setText(String.valueOf(allApps.size()));
                 filterApps("");
             });
         }).start();
@@ -145,19 +148,19 @@ public class MainActivity extends Activity {
         adapter.notifyDataSetChanged();
     }
 
-    private void togglePackage(String packageName, CheckBox cb) {
+    private void togglePackage(String packageName, SwitchCompat sw) {
         if (excludedPackages.contains(packageName)) {
             excludedPackages.remove(packageName);
-            cb.setChecked(false);
+            sw.setChecked(false);
         } else {
             excludedPackages.add(packageName);
-            cb.setChecked(true);
+            sw.setChecked(true);
         }
         commitAndNotify();
     }
 
     private void updateCount() {
-        tvCount.setText("已排除 " + excludedPackages.size() + " 个应用");
+        tvCount.setText(String.valueOf(excludedPackages.size()));
     }
 
     static class AppItem {
@@ -181,7 +184,7 @@ public class MainActivity extends Activity {
                 holder.ivIcon = convertView.findViewById(R.id.iv_icon);
                 holder.tvName = convertView.findViewById(R.id.tv_name);
                 holder.tvPkg = convertView.findViewById(R.id.tv_pkg);
-                holder.cbExclude = convertView.findViewById(R.id.cb_exclude);
+                holder.swExclude = convertView.findViewById(R.id.cb_exclude);
                 convertView.setTag(holder);
             } else {
                 holder = (ViewHolder) convertView.getTag();
@@ -191,11 +194,11 @@ public class MainActivity extends Activity {
             holder.ivIcon.setImageDrawable(item.icon);
             holder.tvName.setText(item.label);
             holder.tvPkg.setText(item.packageName);
-            holder.cbExclude.setChecked(excludedPackages.contains(item.packageName));
+            holder.swExclude.setChecked(excludedPackages.contains(item.packageName));
 
-            // 整行点击切换勾选状态；CheckBox 本身不可点击，避免事件冲突
-            final CheckBox cb = holder.cbExclude;
-            convertView.setOnClickListener(v -> togglePackage(item.packageName, cb));
+            // 整行点击切换勾选状态；Switch 本身不可点击，避免事件冲突
+            final SwitchCompat sw = holder.swExclude;
+            convertView.setOnClickListener(v -> togglePackage(item.packageName, sw));
 
             return convertView;
         }
@@ -205,6 +208,6 @@ public class MainActivity extends Activity {
         ImageView ivIcon;
         TextView tvName;
         TextView tvPkg;
-        CheckBox cbExclude;
+        SwitchCompat swExclude;
     }
 }
