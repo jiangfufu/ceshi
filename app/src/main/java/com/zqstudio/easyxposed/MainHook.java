@@ -472,8 +472,8 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
                                         }
                                         updateExcluded(latest);
                                         XposedBridge.log(TAG + "收到配置变更，当前排除 "
-                                                + latest.size() + " 个应用: " + latest);
-                                        rebuildTunnel(c);
+                                                + latest.size() + " 个应用: " + latest
+                                                + "（下次建立 VPN 连接时生效，不断开当前隧道）");
                                     }
                                 };
                                 IntentFilter filter = new IntentFilter(ACTION_CONFIG_CHANGED);
@@ -494,29 +494,18 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     }
 
     /**
-     * 重建隧道以应用最新排除列表。
-     * 优先反射调用目标 VPN 应用常见的“重连”方法；否则结束并重启其主 Activity/服务。
-     * 兜底策略不会破坏现有连接逻辑——下一次 establish() 会自动读取最新配置。
+     * 不再主动重建隧道。
+     *
+     * 先前版本反射调用 onRevoke/reconnect 等方法“强制重连”，但 onRevoke 是
+     * VpnService 被系统撤销时的回调，直接调用会立即关闭正在运行的隧道，
+     * 导致加速器断连——这正是“一勾选就断网”的根因。
+     *
+     * 现在的策略：勾选只更新进程内缓存，完全不碰正在运行的 VpnService。
+     * 下一次 establish()（加速器下次连接/重连时）会自动读取最新排除列表，
+     * 因此配置依然生效，只是从“立即”变为“下次连接生效”，换来不断连。
      */
     private void rebuildTunnel(Context ctx) {
-        // 1) 反射尝试常见的重连入口（不同加速器实现不一）
-        if (vpnServiceInstance != null) {
-            String[] candidates = {"reconnect", "restartVpn", "restart", "onRevoke"};
-            for (String name : candidates) {
-                try {
-                    Method m = vpnServiceInstance.getClass().getDeclaredMethod(name);
-                    m.setAccessible(true);
-                    m.invoke(vpnServiceInstance);
-                    XposedBridge.log(TAG + "已调用重连方法: " + name);
-                    return;
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-
-        // 2) 兜底：广播发出后，下一次 establish() 会强制重载最新配置，
-        //    这里仅记录，避免误杀正在运行的隧道。
-        XposedBridge.log(TAG + "已刷新排除列表；如为当前运行中的隧道，将在下次重连时应用最新规则");
+        XposedBridge.log(TAG + "配置已更新到内存缓存，将在下次建立 VPN 连接时生效（不打断当前隧道）");
     }
 
     // ---------------------------------------------------------------- 路由与抠洞（保持不变）
