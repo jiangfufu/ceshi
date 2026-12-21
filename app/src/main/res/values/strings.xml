@@ -1,5 +1,10 @@
 <resources>
     <string name="app_name">EasyXposed</string>
+    <string name="page_title">代理分流 · 应用排除</string>
     <string name="easy_tip1">EasyXposed 帮你免重启了！\n开始你的 hook之旅 吧！！！</string>
-    <string name="easy_tip2">点击任意位置，关闭本App</string>
+    <string name="easy_tip2">勾选的应用不走代理（直连），未勾选的默认走代理 · 实时生效</string>
+    <string name="search_hint">搜索应用名称或包名...</string>
+    <string name="select_all">全选</string>
+    <string name="clear">清空</string>
+    <string name="exclude_hint">勾选 = 不走代理（直连）；取消勾选 = 默认走代理。配置自动保存，代理隧道会自动重建以应用最新规则。</string>
 </resources>

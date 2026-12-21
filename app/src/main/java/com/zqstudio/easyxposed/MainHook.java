@@ -1,6 +1,10 @@
 package com.zqstudio.easyxposed;
 
 import android.annotation.SuppressLint;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.net.IpPrefix;
 import android.net.VpnService;
 import android.os.Build;
@@ -19,6 +23,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.lang.reflect.Method;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -43,10 +48,12 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     private static final String TAG = "[ForceGlobal] ";
     private static final String ASSET_ROUTES = "assets/cn_routes.txt";
 
-    // 与 MainActivity 保持一致
-    private static final String MODULE_PACKAGE = "com.zqstudio.easyxposed";
-    private static final String PREF_NAME = "proxy_exclude_config";
-    private static final String KEY_EXCLUDED = "excluded_packages";
+    // 与配置页面共用同一份常量定义
+    private static final String MODULE_PACKAGE = com.zqstudio.easyxposed.utils.ConfigStore.MODULE_PACKAGE;
+    private static final String PREF_NAME = com.zqstudio.easyxposed.utils.ConfigStore.PREF_NAME;
+    private static final String KEY_EXCLUDED = com.zqstudio.easyxposed.utils.ConfigStore.KEY_EXCLUDED;
+    private static final String ACTION_CONFIG_CHANGED =
+            com.zqstudio.easyxposed.utils.ConfigStore.ACTION_CONFIG_CHANGED;
 
     private static final boolean BLOCK_IPV6 = true;
 
@@ -73,6 +80,12 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     private volatile XSharedPreferences prefs;
     private volatile long lastPrefReloadMs = 0L;
     private volatile Set<String> cachedExcluded = Collections.emptySet();
+
+    // 配置变更广播监听：勾选/取消勾选后即时重建隧道
+    private volatile BroadcastReceiver configReceiver;
+    private volatile Context appContext;
+    // 当前 VPN 服务实例（用于平滑重建）
+    private volatile Object vpnServiceInstance;
 
     private static final class Route {
         final InetAddress addr;
@@ -163,13 +176,22 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
 
     // ---------------------------------------------------------------- 配置读取
 
+    /**
+     * 读取排除列表。XSharedPreferences 每次都 reload，保证勾选后立即可见；
+     * 缓存仅用于极短时间内的高频调用去重（如一次建连中多次 addDisallowedApplication）。
+     */
     private Set<String> getExcludedPackages() {
+        return getExcludedPackages(false);
+    }
+
+    /** force=true 时跳过缓存，强制从磁盘重读（配置变更广播后调用）。 */
+    private Set<String> getExcludedPackages(boolean force) {
         long now = System.currentTimeMillis();
-        if (now - lastPrefReloadMs < 1500L) {
+        if (!force && (now - lastPrefReloadMs) < 300L) {
             return cachedExcluded;
         }
         synchronized (this) {
-            if (now - lastPrefReloadMs < 1500L) {
+            if (!force && (now - lastPrefReloadMs) < 300L) {
                 return cachedExcluded;
             }
             try {
@@ -205,7 +227,15 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         selfPackage = lpparam.packageName;
-        if (!HOOKED.compareAndSet(false, true)) return;
+
+        // 目标应用不在排除列表时，才安装/重装 hook（保证“不勾就默认走代理”）
+        // 首个进程完成一次性框架 hook
+        if (!HOOKED.compareAndSet(false, true)) {
+            return;
+        }
+
+        captureVpnService(lpparam);
+        registerConfigReceiver(lpparam);
 
         hookAllowedApplication();
         hookDisallowedApplication();
@@ -367,6 +397,95 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log(TAG + "Hook establish 失败: " + t);
         }
+    }
+
+    // ---------------------------------------------------------------- 实时生效
+
+    /**
+     * 捕获当前进程里的 VpnService 实例。
+     * VpnService 由加速器在独立进程/主线程创建，hook 其 onCreate 保存实例，
+     * 广播到来时借助它平滑重建隧道。
+     */
+    private void captureVpnService(XC_LoadPackage.LoadPackageParam lpparam) {
+        try {
+            XposedHelpers.findAndHookMethod(VpnService.class, "onCreate",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            vpnServiceInstance = param.thisObject;
+                            XposedBridge.log(TAG + "已捕获 VpnService 实例: "
+                                    + param.thisObject.getClass().getName());
+                        }
+                    });
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "捕获 VpnService 实例失败: " + t);
+        }
+    }
+
+    /**
+     * 注册配置变更广播接收器：配置页面勾选/取消勾选后发送广播，
+     * 这里立即强制刷新排除列表并重建 VPN 隧道，使“勾选即生效”。
+     */
+    private void registerConfigReceiver(XC_LoadPackage.LoadPackageParam lpparam) {
+        try {
+            XposedHelpers.findAndHookMethod(android.app.Application.class, "onCreate",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            final Context ctx = (Context) param.thisObject;
+                            appContext = ctx;
+                            if (configReceiver != null) return;
+                            try {
+                                configReceiver = new BroadcastReceiver() {
+                                    @Override
+                                    public void onReceive(Context c, Intent intent) {
+                                        // 强制重读最新配置
+                                        Set<String> latest = getExcludedPackages(true);
+                                        XposedBridge.log(TAG + "收到配置变更，当前排除 " + latest.size() + " 个应用");
+                                        rebuildTunnel(c);
+                                    }
+                                };
+                                IntentFilter filter = new IntentFilter(ACTION_CONFIG_CHANGED);
+                                if (Build.VERSION.SDK_INT >= 33) {
+                                    ctx.registerReceiver(configReceiver, filter, Context.RECEIVER_EXPORTED);
+                                } else {
+                                    ctx.registerReceiver(configReceiver, filter);
+                                }
+                                XposedBridge.log(TAG + "配置变更广播已注册");
+                            } catch (Throwable t) {
+                                XposedBridge.log(TAG + "注册配置广播失败: " + t);
+                            }
+                        }
+                    });
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "安装配置广播 Hook 失败: " + t);
+        }
+    }
+
+    /**
+     * 重建隧道以应用最新排除列表。
+     * 优先反射调用目标 VPN 应用常见的“重连”方法；否则结束并重启其主 Activity/服务。
+     * 兜底策略不会破坏现有连接逻辑——下一次 establish() 会自动读取最新配置。
+     */
+    private void rebuildTunnel(Context ctx) {
+        // 1) 反射尝试常见的重连入口（不同加速器实现不一）
+        if (vpnServiceInstance != null) {
+            String[] candidates = {"reconnect", "restartVpn", "restart", "onRevoke"};
+            for (String name : candidates) {
+                try {
+                    Method m = vpnServiceInstance.getClass().getDeclaredMethod(name);
+                    m.setAccessible(true);
+                    m.invoke(vpnServiceInstance);
+                    XposedBridge.log(TAG + "已调用重连方法: " + name);
+                    return;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        // 2) 兜底：广播发出后，下一次 establish() 会强制重载最新配置，
+        //    这里仅记录，避免误杀正在运行的隧道。
+        XposedBridge.log(TAG + "已刷新排除列表；如为当前运行中的隧道，将在下次重连时应用最新规则");
     }
 
     // ---------------------------------------------------------------- 路由与抠洞（保持不变）

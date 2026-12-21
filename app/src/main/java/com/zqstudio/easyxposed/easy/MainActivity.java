@@ -1,8 +1,6 @@
-package com.zqstudio.easyxposed;
+package com.zqstudio.easyxposed.easy;
 
 import android.app.Activity;
-import android.content.Context;
-import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.graphics.drawable.Drawable;
@@ -20,6 +18,9 @@ import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.zqstudio.easyxposed.R;
+import com.zqstudio.easyxposed.utils.ConfigStore;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -31,7 +32,6 @@ public class MainActivity extends Activity {
     public static final String PREF_NAME = "proxy_exclude_config";
     public static final String KEY_EXCLUDED = "excluded_packages";
 
-    private SharedPreferences prefs;
     private Set<String> excludedPackages = new HashSet<>();
     private final List<AppItem> allApps = new ArrayList<>();
     private final List<AppItem> filteredApps = new ArrayList<>();
@@ -42,15 +42,7 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
-        try {
-            // LSPosed 环境下使用 MODE_WORLD_READABLE 供 Hook 进程读取
-            prefs = getSharedPreferences(PREF_NAME, Context.MODE_WORLD_READABLE);
-        } catch (SecurityException e) {
-            Toast.makeText(this, "请先在 LSPosed 中激活本模块再打开设置", Toast.LENGTH_LONG).show();
-            prefs = getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
-        }
-
-        excludedPackages = new HashSet<>(prefs.getStringSet(KEY_EXCLUDED, new HashSet<>()));
+        excludedPackages = ConfigStore.load(this);
 
         EditText etSearch = findViewById(R.id.et_search);
         ListView lvApps = findViewById(R.id.lv_apps);
@@ -117,7 +109,8 @@ public class MainActivity extends Activity {
     }
 
     private void saveExcluded() {
-        prefs.edit().putStringSet(KEY_EXCLUDED, new HashSet<>(excludedPackages)).apply();
+        ConfigStore.save(this, excludedPackages);
+        ConfigStore.notifyChanged(this);
     }
 
     static class AppItem {
