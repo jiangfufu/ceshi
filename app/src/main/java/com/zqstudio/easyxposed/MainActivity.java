@@ -1,6 +1,7 @@
 package com.zqstudio.easyxposed;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.graphics.drawable.Drawable;
@@ -32,6 +33,7 @@ import java.util.Set;
  * 代理分流配置页面。
  * 勾选 = 不走本模块代理（直连）；未勾选 = 默认走代理。
  * 任何勾选变更都会同步落盘；不打断当前连接，下次建立代理隧道时自动生效。
+ * 页面同时提供 IP/CIDR 规则入口（强制代理 / 强制直连）。
  */
 public class MainActivity extends Activity {
 
@@ -41,6 +43,7 @@ public class MainActivity extends Activity {
     private AppAdapter adapter;
     private TextView tvCount;
     private TextView tvTotal;
+    private TextView tvRulesCount;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -53,8 +56,10 @@ public class MainActivity extends Activity {
         ListView lvApps = findViewById(R.id.lv_apps);
         tvCount = findViewById(R.id.tv_count);
         tvTotal = findViewById(R.id.tv_total);
+        tvRulesCount = findViewById(R.id.tv_rules_count);
         Button btnSelectAll = findViewById(R.id.btn_select_all);
         Button btnClear = findViewById(R.id.btn_clear);
+        View btnOpenRules = findViewById(R.id.btn_open_rules);
 
         adapter = new AppAdapter();
         lvApps.setAdapter(adapter);
@@ -79,8 +84,25 @@ public class MainActivity extends Activity {
             commitAndNotify();
         });
 
+        btnOpenRules.setOnClickListener(v ->
+                startActivity(new Intent(MainActivity.this, RuleActivity.class)));
+
         updateCount();
+        updateRulesCount();
         loadApps();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // 从规则页返回后刷新规则条数
+        updateRulesCount();
+    }
+
+    private void updateRulesCount() {
+        if (tvRulesCount != null) {
+            tvRulesCount.setText(String.valueOf(ConfigStore.loadRules(this).size()));
+        }
     }
 
     /** 异步加载已安装应用，避免阻塞 UI。 */

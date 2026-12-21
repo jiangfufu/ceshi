@@ -12,4 +12,26 @@
     <string name="stat_total">应用总数</string>
     <string name="stat_mode">直连</string>
     <string name="stat_mode_label">分流模式</string>
+
+    <!-- IP/CIDR 规则页 -->
+    <string name="rule_page_title">IP / CIDR 规则</string>
+    <string name="rule_tip">强制代理 / 强制直连 · 持久保存，下次建立代理连接时生效</string>
+    <string name="rule_input_hint">输入 CIDR，例如 203.208.32.0/19 或 2001:db8::/32</string>
+    <string name="rule_add_proxy">+ 强制代理</string>
+    <string name="rule_add_direct">+ 强制直连</string>
+    <string name="rule_hint">强制代理 = 从国内直连网段中扣除，确保进入加速器隧道；强制直连 = 加入排除路由，不进隧道。同一 CIDR 只保留一条规则。</string>
+    <string name="rule_count_label">当前规则</string>
+    <string name="rule_empty">暂无规则，默认全部走代理</string>
+    <string name="rule_delete">删除</string>
+    <string name="rule_badge_proxy">代理</string>
+    <string name="rule_badge_direct">直连</string>
+    <string name="rule_input_empty">请先输入 CIDR，例如 1.2.3.0/24</string>
+    <string name="rule_invalid">CIDR 格式不正确，仅支持 IPv4/IPv6 网段</string>
+    <string name="rule_saved">已保存，下次建立代理连接时生效</string>
+    <string name="rule_deleted">规则已删除</string>
+    <string name="rule_cleared">规则已清空</string>
+    <string name="rule_already_empty">当前没有规则</string>
+    <string name="open_rules">IP / CIDR 规则</string>
+    <string name="open_rules_sub">强制代理 / 强制直连</string>
+    <string name="rule_count_unit">条</string>
 </resources>

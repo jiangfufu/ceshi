@@ -38,9 +38,10 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 /**
  * 改进版 ForceGlobal Hook：
  * 1. 强制全局应用代理（自排除防回环 + 支持界面持久排除指定 App，建隧道时生效）。
- * 2. 支持屏蔽 IPv6（解决 Google Play 等应用因节点 IPv6 丢包导致的漫长等待超时）。
- * 3. 从 cn_routes.txt 剔除 Google 国内 CDN 网段，强制其走 VPN 防止运营商 QoS 限速。
- * 4. 精确网段抠洞（不因单个 DNS IP 跳过整个 /8 大网段）+ 默认路由兜底。
+ * 2. 支持界面配置的 IP/CIDR 规则：proxy 强制走代理、direct 强制直连，建隧道时读取最新规则。
+ * 3. 支持屏蔽 IPv6（解决 Google Play 等应用因节点 IPv6 丢包导致的漫长等待超时）。
+ * 4. 从 cn_routes.txt 剔除 Google 国内 CDN 网段，强制其走 VPN 防止运营商 QoS 限速。
+ * 5. 精确网段抠洞（不因单个 DNS IP 跳过整个 /8 大网段）+ 默认路由兜底。
  */
 public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
 
@@ -54,6 +55,18 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
             com.zqstudio.easyxposed.utils.ConfigStore.COLUMN_PACKAGE;
     private static final String SHADOW_PATH =
             com.zqstudio.easyxposed.utils.ConfigStore.SHADOW_PATH;
+
+    // IP/CIDR 规则（proxy = 强制走代理；direct = 强制直连）
+    private static final Uri RULES_URI =
+            Uri.parse(com.zqstudio.easyxposed.utils.ConfigStore.CONTENT_URI_RULES);
+    private static final String COLUMN_RULE =
+            com.zqstudio.easyxposed.utils.ConfigStore.COLUMN_RULE;
+    private static final String SHADOW_RULES_PATH =
+            com.zqstudio.easyxposed.utils.ConfigStore.SHADOW_RULES_PATH;
+    private static final String RULE_PROXY =
+            com.zqstudio.easyxposed.utils.ConfigStore.RULE_PROXY;
+    private static final String RULE_DIRECT =
+            com.zqstudio.easyxposed.utils.ConfigStore.RULE_DIRECT;
 
     private static final boolean BLOCK_IPV6 = true;
 
@@ -77,7 +90,6 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     private static final AtomicBoolean HOOKED = new AtomicBoolean(false);
     private volatile String modulePath;
     private volatile String selfPackage;
-    private List<Route> routes;
 
     /**
      * 进程内排除列表缓存。每次建立 VPN 隧道前从模块 ContentProvider 读取最新持久化配置，
@@ -86,6 +98,15 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
      */
     private volatile Set<String> cachedExcluded = Collections.emptySet();
     private volatile Context appContext;
+
+    /**
+     * 进程内 IP/CIDR 规则缓存，元素为 "action|cidr"。
+     * 每次 establish() 前从模块 ContentProvider 重新读取，保证规则变更在下次建隧道时生效。
+     */
+    private volatile Set<String> cachedRules = Collections.emptySet();
+
+    /** 内置直连网段（私网/本地）解析后的缓存，不含用户规则。 */
+    private List<Route> baseRoutesCache;
 
     private static final class Route {
         final InetAddress addr;
@@ -254,6 +275,90 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
         return out;
     }
 
+    // ---------------------------------------------------------------- IP/CIDR 规则读取
+
+    /**
+     * 从模块 ContentProvider 读取最新 IP/CIDR 规则（"action|cidr"）。
+     * 与排除列表一致：每次 establish() 前重读，规则变更在下一次建隧道时生效。
+     */
+    private void refreshRulesFromProvider() {
+        Set<String> fromProvider = queryRulesFromProvider();
+        if (fromProvider != null) {
+            updateRules(fromProvider);
+            XposedBridge.log(TAG + "从配置 Provider 加载 IP 规则: " + fromProvider.size() + " 条");
+            return;
+        }
+        if (cachedRules.isEmpty()) {
+            updateRules(readShadowRules());
+        }
+    }
+
+    private void updateRules(Set<String> incoming) {
+        cachedRules = incoming == null
+                ? Collections.<String>emptySet()
+                : Collections.unmodifiableSet(new HashSet<String>(incoming));
+    }
+
+    private Set<String> queryRulesFromProvider() {
+        Context ctx = appContext;
+        if (ctx == null) return null;
+        Cursor cursor = null;
+        try {
+            cursor = ctx.getContentResolver().query(
+                    RULES_URI, new String[]{COLUMN_RULE}, null, null, null);
+            if (cursor == null) return null;
+            Set<String> result = new HashSet<String>();
+            while (cursor.moveToNext()) {
+                String rule = cursor.getString(0);
+                if (rule != null && !rule.trim().isEmpty()) result.add(rule.trim());
+            }
+            return result;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "读取规则 Provider 失败: " + t);
+            return null;
+        } finally {
+            if (cursor != null) {
+                try { cursor.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    /** Provider 不可用时的兜底：从影子文件读取 IP 规则。 */
+    private Set<String> readShadowRules() {
+        File f = new File(SHADOW_RULES_PATH);
+        if (!f.exists()) return Collections.<String>emptySet();
+        Set<String> out = new HashSet<String>();
+        BufferedReader br = null;
+        try {
+            br = new BufferedReader(new FileReader(f));
+            String line;
+            while ((line = br.readLine()) != null) {
+                line = line.trim();
+                if (!line.isEmpty()) out.add(line);
+            }
+            XposedBridge.log(TAG + "从影子文件加载 IP 规则: " + out.size() + " 条");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "读取影子规则失败: " + t);
+        } finally {
+            if (br != null) {
+                try { br.close(); } catch (Throwable ignored) {}
+            }
+        }
+        return out;
+    }
+
+    /** 解析 "action|cidr"；格式非法返回 null。 */
+    private static String[] splitRule(String rule) {
+        if (rule == null) return null;
+        String trimmed = rule.trim();
+        int sep = trimmed.indexOf('|');
+        if (sep <= 0 || sep == trimmed.length() - 1) return null;
+        String action = trimmed.substring(0, sep);
+        String cidr = trimmed.substring(sep + 1);
+        if (!RULE_PROXY.equals(action) && !RULE_DIRECT.equals(action)) return null;
+        return new String[]{action, cidr};
+    }
+
     // ---------------------------------------------------------------- 入口
 
     @Override
@@ -399,6 +504,8 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
 
                             // 2. 应用用户在界面勾选的排除列表（每次建连前从 Provider 重载最新配置）
                             refreshExcludedFromProvider();
+                            // 2.1 读取最新 IP/CIDR 规则（proxy 强制代理 / direct 强制直连）
+                            refreshRulesFromProvider();
                             Set<String> excluded = getExcludedPackages();
                             int excludedOk = 0;
                             for (String pkg : excluded) {
@@ -452,6 +559,7 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
                         protected void afterHookedMethod(MethodHookParam param) {
                             appContext = (Context) param.thisObject;
                             refreshExcludedFromProvider();
+                            refreshRulesFromProvider();
                         }
                     });
         } catch (Throwable t) {
@@ -464,11 +572,12 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     @SuppressLint("NewApi")
     private void excludeRoutes(VpnService.Builder builder, State st) {
         if (Build.VERSION.SDK_INT < 33) {
-            XposedBridge.log(TAG + "系统低于 Android 13，跳过 excludeRoute");
+            XposedBridge.log(TAG + "系统低于 Android 13，不支持 excludeRoute："
+                    + "direct 规则无法生效，proxy 规则仍按默认全量路由走代理");
             return;
         }
 
-        List<Route> list = routes();
+        List<Route> list = buildExcludeRoutes();
         if (list.isEmpty()) {
             XposedBridge.log(TAG + "没有可用的排除路由表，全部走 VPN");
             return;
@@ -551,8 +660,8 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
         }
     }
 
-    private synchronized List<Route> routes() {
-        if (routes != null) return routes;
+    private synchronized List<Route> baseRoutes() {
+        if (baseRoutesCache != null) return baseRoutesCache;
 
         List<String> lines = new ArrayList<>(Arrays.asList(PRIVATE_ROUTES));
         List<String> fromAsset = readAssetLines();
@@ -570,23 +679,68 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
         }
 
         List<Route> merged = merge(parsed);
-        List<Route> finalRoutes = applyForceProxyOverrides(merged);
-
         if (hasAsset) {
             XposedBridge.log(TAG + "从 " + ASSET_ROUTES + " 加载 " + fromAsset.size()
-                    + " 条，合并并扣除强制代理段后共 " + finalRoutes.size() + " 条");
+                    + " 条，合并后共 " + merged.size() + " 条");
         }
-        routes = finalRoutes;
-        return routes;
+        baseRoutesCache = merged;
+        return baseRoutesCache;
     }
 
-    private static List<Route> applyForceProxyOverrides(List<Route> baseRoutes) {
-        List<Route> overrides = new ArrayList<>();
+    /**
+     * 计算本次建隧道要下发的排除路由表（= 直连网段）。
+     *
+     * 组成：
+     * 1. 内置私网/本地段 + cn_routes.txt 国内网段（baseRoutes）；
+     * 2. 用户 direct 规则：加入排除表，强制直连；
+     * 3. 内置 FORCE_PROXY_OVERRIDE + 用户 proxy 规则：从排除表中扣除，强制走代理。
+     *
+     * 用户 proxy 规则优先级高于 direct 规则（同一 CIDR 在规则页只保留一条）。
+     */
+    private List<Route> buildExcludeRoutes() {
+        List<Route> base = new ArrayList<>(baseRoutes());
+
+        List<Route> proxyOverrides = new ArrayList<>();
         for (String cidr : FORCE_PROXY_OVERRIDE) {
             Route r = parse(cidr);
-            if (r != null) overrides.add(r);
+            if (r != null) proxyOverrides.add(r);
         }
-        if (overrides.isEmpty()) return baseRoutes;
+
+        int directCount = 0;
+        int proxyCount = 0;
+        int invalidCount = 0;
+        for (String rule : cachedRules) {
+            String[] parts = splitRule(rule);
+            if (parts == null) {
+                invalidCount++;
+                continue;
+            }
+            Route r = parse(parts[1]);
+            if (r == null) {
+                invalidCount++;
+                continue;
+            }
+            if (RULE_PROXY.equals(parts[0])) {
+                proxyOverrides.add(r);
+                proxyCount++;
+            } else if (RULE_DIRECT.equals(parts[0])) {
+                base.add(r);
+                directCount++;
+            } else {
+                invalidCount++;
+            }
+        }
+
+        List<Route> merged = merge(base);
+        List<Route> out = applyForceProxyOverrides(merged, proxyOverrides);
+
+        XposedBridge.log(TAG + "应用 IP 规则: 强制直连 " + directCount + " 条，强制代理 " + proxyCount
+                + " 条，忽略 " + invalidCount + " 条；排除路由共 " + out.size() + " 条");
+        return out;
+    }
+
+    private static List<Route> applyForceProxyOverrides(List<Route> baseRoutes, List<Route> overrides) {
+        if (overrides == null || overrides.isEmpty()) return baseRoutes;
 
         List<Route> v4Base = new ArrayList<>();
         List<Route> v6Base = new ArrayList<>();

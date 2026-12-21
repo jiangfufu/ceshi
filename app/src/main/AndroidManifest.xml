@@ -22,7 +22,13 @@
             </intent-filter>
         </activity>
 
-        <!-- 供 Hook 进程读取持久化的排除应用列表；只读，无自定义权限 -->
+        <!-- IP/CIDR 规则配置页 -->
+        <activity
+            android:name="com.zqstudio.easyxposed.RuleActivity"
+            android:exported="false"
+            android:label="IP/CIDR 规则" />
+
+        <!-- 供 Hook 进程读取持久化的排除应用列表与 IP 规则；只读，无自定义权限 -->
         <provider
             android:name=".utils.ConfigProvider"
             android:authorities="com.zqstudio.easyxposed.config"
