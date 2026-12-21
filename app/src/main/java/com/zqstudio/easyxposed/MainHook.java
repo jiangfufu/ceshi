@@ -93,6 +93,9 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     private volatile Context appContext;
     // 当前 VPN 服务实例（用于平滑重建）
     private volatile Object vpnServiceInstance;
+    // 缓存加速器最近一次“启动连接”用的 Intent（含 COMMAND + V2RAY_CONFIG），
+    // 配置变更后用它重新调用 onStartCommand，走加速器自身完整重连流程。
+    private volatile Intent lastConnectIntent;
 
     private static final class Route {
         final InetAddress addr;
@@ -433,11 +436,54 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
                                 vpnServiceInstance = o;
                                 XposedBridge.log(TAG + "已捕获 VpnService 实例: "
                                         + o.getClass().getName());
+                                // 动态 hook 该类自身的 onStartCommand：
+                                // 加速器覆写了 onStartCommand，hook 父类 Service 无效。
+                                hookStartCommandOf(o.getClass());
                             }
                         }
                     });
         } catch (Throwable t) {
             XposedBridge.log(TAG + "捕获 VpnService 实例失败: " + t);
+        }
+    }
+
+    /** 已 hook 过 onStartCommand 的类，避免重复 hook */
+    private volatile Class<?> hookedStartClass;
+
+    /**
+     * hook 加速器 VpnService 子类自身的 onStartCommand，缓存“启动连接”Intent。
+     * 该类（v2rayNG 架构）从 Intent 读取 COMMAND(枚举) 与 V2RAY_CONFIG，
+     * START 命令会 onDestroy 旧隧道再 startCore 建新隧道。保存这个 Intent，
+     * 配置变更后原样重放即可触发加速器自己的完整重连。
+     */
+    private void hookStartCommandOf(Class<?> cls) {
+        if (cls == null || cls == hookedStartClass) return;
+        hookedStartClass = cls;
+        try {
+            XposedBridge.hookAllMethods(cls, "onStartCommand", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    Intent intent = (Intent) param.args[0];
+                    if (intent == null) return;
+                    StringBuilder keys = new StringBuilder();
+                    try {
+                        android.os.Bundle ex = intent.getExtras();
+                        if (ex != null) {
+                            for (String k : ex.keySet()) keys.append(k).append(' ');
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    XposedBridge.log(TAG + "onStartCommand extra keys: " + keys
+                            + " action=" + intent.getAction());
+                    if (intent.hasExtra("V2RAY_CONFIG")) {
+                        lastConnectIntent = intent;
+                        XposedBridge.log(TAG + "已缓存加速器连接 Intent（含 V2RAY_CONFIG）");
+                    }
+                }
+            });
+            XposedBridge.log(TAG + "已 hook " + cls.getName() + ".onStartCommand");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "hook onStartCommand 失败: " + t);
         }
     }
 
@@ -472,8 +518,10 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
                                         }
                                         updateExcluded(latest);
                                         XposedBridge.log(TAG + "收到配置变更，当前排除 "
-                                                + latest.size() + " 个应用: " + latest
-                                                + "（下次建立 VPN 连接时生效，不断开当前隧道）");
+                                                + latest.size() + " 个应用: " + latest);
+                                        // 触发加速器自身重连以立即应用；仅极短闪断，
+                                        // 未连接时不重放（rebuildTunnel 内部判断）。
+                                        rebuildTunnel(c);
                                     }
                                 };
                                 IntentFilter filter = new IntentFilter(ACTION_CONFIG_CHANGED);
@@ -494,18 +542,32 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     }
 
     /**
-     * 不再主动重建隧道。
+     * 触发加速器自身“重新连接”以应用最新排除列表。
      *
-     * 先前版本反射调用 onRevoke/reconnect 等方法“强制重连”，但 onRevoke 是
-     * VpnService 被系统撤销时的回调，直接调用会立即关闭正在运行的隧道，
-     * 导致加速器断连——这正是“一勾选就断网”的根因。
+     * 为什么不用 onRevoke：那是 VpnService 被系统撤销的回调，直接调用只会关闭
+     * 隧道而加速器不会自动重连，导致长时间断网。
      *
-     * 现在的策略：勾选只更新进程内缓存，完全不碰正在运行的 VpnService。
-     * 下一次 establish()（加速器下次连接/重连时）会自动读取最新排除列表，
-     * 因此配置依然生效，只是从“立即”变为“下次连接生效”，换来不断连。
+     * 正确做法：重放加速器启动连接时用的那个 Intent（含 COMMAND + V2RAY_CONFIG），
+     * 调用其 onStartCommand。加速器会走自己的完整流程：onDestroy 旧隧道 →
+     * startCore → 新建隧道 → establish()，此时 hook 会用最新排除列表配置
+     * addDisallowedApplication。表现为极短暂闪断（与用户手动断开重连一致），
+     * 之后立即生效。
      */
     private void rebuildTunnel(Context ctx) {
-        XposedBridge.log(TAG + "配置已更新到内存缓存，将在下次建立 VPN 连接时生效（不打断当前隧道）");
+        if (vpnServiceInstance == null || lastConnectIntent == null) {
+            XposedBridge.log(TAG + "无连接 Intent 缓存（加速器未连接），配置将在下次建立 VPN 连接时生效");
+            return;
+        }
+        try {
+            Method m = vpnServiceInstance.getClass().getMethod(
+                    "onStartCommand", Intent.class, int.class, int.class);
+            m.setAccessible(true);
+            // 复用同一个 Intent：其中 COMMAND=START、V2RAY_CONFIG=当前配置
+            m.invoke(vpnServiceInstance, lastConnectIntent, 0, 0);
+            XposedBridge.log(TAG + "已重放加速器连接 Intent 触发重连，最新排除列表将生效");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "重放连接 Intent 失败: " + t);
+        }
     }
 
     // ---------------------------------------------------------------- 路由与抠洞（保持不变）
