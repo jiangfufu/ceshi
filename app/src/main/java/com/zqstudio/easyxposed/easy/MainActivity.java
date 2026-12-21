@@ -43,6 +43,8 @@ public class MainActivity extends Activity {
         setContentView(R.layout.activity_main);
 
         excludedPackages = ConfigStore.load(this);
+        // 打开配置页即广播一次当前列表，同步到各进程（含加速器 VPN 进程）
+        ConfigStore.notifyChanged(this, excludedPackages);
 
         EditText etSearch = findViewById(R.id.et_search);
         ListView lvApps = findViewById(R.id.lv_apps);
@@ -110,7 +112,7 @@ public class MainActivity extends Activity {
 
     private void saveExcluded() {
         ConfigStore.save(this, excludedPackages);
-        ConfigStore.notifyChanged(this);
+        ConfigStore.notifyChanged(this, excludedPackages);
     }
 
     static class AppItem {

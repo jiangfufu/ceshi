@@ -10,6 +10,8 @@ import android.net.VpnService;
 import android.os.Build;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileReader;
 import java.io.InputStreamReader;
 import java.math.BigInteger;
 import java.net.Inet6Address;
@@ -31,7 +33,6 @@ import java.util.zip.ZipFile;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.IXposedHookZygoteInit;
 import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XSharedPreferences;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
@@ -49,11 +50,12 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     private static final String ASSET_ROUTES = "assets/cn_routes.txt";
 
     // 与配置页面共用同一份常量定义
-    private static final String MODULE_PACKAGE = com.zqstudio.easyxposed.utils.ConfigStore.MODULE_PACKAGE;
-    private static final String PREF_NAME = com.zqstudio.easyxposed.utils.ConfigStore.PREF_NAME;
-    private static final String KEY_EXCLUDED = com.zqstudio.easyxposed.utils.ConfigStore.KEY_EXCLUDED;
     private static final String ACTION_CONFIG_CHANGED =
             com.zqstudio.easyxposed.utils.ConfigStore.ACTION_CONFIG_CHANGED;
+    private static final String EXTRA_EXCLUDED =
+            com.zqstudio.easyxposed.utils.ConfigStore.EXTRA_EXCLUDED;
+    private static final String SHADOW_PATH =
+            com.zqstudio.easyxposed.utils.ConfigStore.SHADOW_PATH;
 
     private static final boolean BLOCK_IPV6 = true;
 
@@ -73,13 +75,18 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
 
     // ---------------------------------------------------------------- 状态
 
+    // 每个目标进程各自 hook 一次（VpnService.Builder 属于 framework，可被任意进程 hook）
     private static final AtomicBoolean HOOKED = new AtomicBoolean(false);
     private volatile String modulePath;
     private volatile String selfPackage;
     private List<Route> routes;
-    private volatile XSharedPreferences prefs;
-    private volatile long lastPrefReloadMs = 0L;
+
+    /**
+     * 进程内排除列表权威缓存。由广播 Intent 携带的数据或影子文件填充，
+     * 完全不依赖跨进程 XSharedPreferences（后者在 SELinux category 隔离下读不到）。
+     */
     private volatile Set<String> cachedExcluded = Collections.emptySet();
+    private volatile long lastExcludedLoadMs = 0L;
 
     // 配置变更广播监听：勾选/取消勾选后即时重建隧道
     private volatile BroadcastReceiver configReceiver;
@@ -177,39 +184,47 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     // ---------------------------------------------------------------- 配置读取
 
     /**
-     * 读取排除列表。XSharedPreferences 每次都 reload，保证勾选后立即可见；
-     * 缓存仅用于极短时间内的高频调用去重（如一次建连中多次 addDisallowedApplication）。
+     * 读取排除列表：直接返回进程内缓存（由广播或影子文件填充）。
+     * 不再使用跨进程 XSharedPreferences —— 它无法读取模块 app 私有目录
+     * （app_data_file 带 SELinux category 隔离），实测加速器进程读到空集。
      */
     private Set<String> getExcludedPackages() {
-        return getExcludedPackages(false);
+        return cachedExcluded;
     }
 
-    /** force=true 时跳过缓存，强制从磁盘重读（配置变更广播后调用）。 */
-    private Set<String> getExcludedPackages(boolean force) {
-        long now = System.currentTimeMillis();
-        if (!force && (now - lastPrefReloadMs) < 300L) {
-            return cachedExcluded;
-        }
-        synchronized (this) {
-            if (!force && (now - lastPrefReloadMs) < 300L) {
-                return cachedExcluded;
+    /** 用广播/影子文件传来的最新列表更新进程内缓存。 */
+    private void updateExcluded(Set<String> incoming) {
+        cachedExcluded = incoming == null
+                ? Collections.emptySet()
+                : Collections.unmodifiableSet(new HashSet<>(incoming));
+        lastExcludedLoadMs = System.currentTimeMillis();
+    }
+
+    /**
+     * 冷启动时从影子文件读取排除列表（/data/local/tmp 为 shell_data_file，所有 app 可读）。
+     * 若读不到则返回空集，等待广播推送。
+     */
+    private Set<String> readShadowExcluded() {
+        File f = new File(SHADOW_PATH);
+        if (!f.exists()) return Collections.emptySet();
+        Set<String> out = new HashSet<>();
+        BufferedReader br = null;
+        try {
+            br = new BufferedReader(new FileReader(f));
+            String line;
+            while ((line = br.readLine()) != null) {
+                line = line.trim();
+                if (!line.isEmpty()) out.add(line);
             }
-            try {
-                if (prefs == null) {
-                    prefs = new XSharedPreferences(MODULE_PACKAGE, PREF_NAME);
-                }
-                prefs.makeWorldReadable();
-                prefs.reload();
-                Set<String> raw = prefs.getStringSet(KEY_EXCLUDED, null);
-                cachedExcluded = raw == null
-                        ? Collections.emptySet()
-                        : Collections.unmodifiableSet(new HashSet<>(raw));
-            } catch (Throwable t) {
-                XposedBridge.log(TAG + "读取排除列表失败: " + t);
+            XposedBridge.log(TAG + "从影子文件加载排除列表: " + out.size() + " 个");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "读取影子配置失败: " + t);
+        } finally {
+            if (br != null) {
+                try { br.close(); } catch (Throwable ignored) {}
             }
-            lastPrefReloadMs = now;
-            return cachedExcluded;
         }
+        return out;
     }
 
     // ---------------------------------------------------------------- 入口
@@ -217,22 +232,21 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     @Override
     public void initZygote(StartupParam startupParam) {
         modulePath = startupParam.modulePath;
-        try {
-            prefs = new XSharedPreferences(MODULE_PACKAGE, PREF_NAME);
-            prefs.makeWorldReadable();
-        } catch (Throwable ignored) {
-        }
+        // 不再在此创建 XSharedPreferences：zygote 里创建的实例会被各进程 fork 复用，
+        // 且无法读取模块私有目录（SELinux category 隔离）。配置改由广播 + 影子文件传递。
     }
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         selfPackage = lpparam.packageName;
 
-        // 目标应用不在排除列表时，才安装/重装 hook（保证“不勾就默认走代理”）
-        // 首个进程完成一次性框架 hook
+        // 每个进程各自安装一次框架 hook（VpnService.Builder 属 framework，任意进程可 hook）
         if (!HOOKED.compareAndSet(false, true)) {
             return;
         }
+
+        // 冷启动先用影子文件初始化排除列表，随后广播会推送最新值覆盖
+        updateExcluded(readShadowExcluded());
 
         captureVpnService(lpparam);
         registerConfigReceiver(lpparam);
@@ -408,13 +422,18 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
      */
     private void captureVpnService(XC_LoadPackage.LoadPackageParam lpparam) {
         try {
-            XposedHelpers.findAndHookMethod(VpnService.class, "onCreate",
+            // VpnService 自身未声明 onCreate（继承自 Service），直接 hook VpnService.class
+            // 会抛 NoSuchMethodError。改为 hook Service.onCreate 并过滤出 VpnService 子类。
+            XposedHelpers.findAndHookMethod(android.app.Service.class, "onCreate",
                     new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
-                            vpnServiceInstance = param.thisObject;
-                            XposedBridge.log(TAG + "已捕获 VpnService 实例: "
-                                    + param.thisObject.getClass().getName());
+                            Object o = param.thisObject;
+                            if (o instanceof VpnService) {
+                                vpnServiceInstance = o;
+                                XposedBridge.log(TAG + "已捕获 VpnService 实例: "
+                                        + o.getClass().getName());
+                            }
                         }
                     });
         } catch (Throwable t) {
@@ -439,9 +458,21 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
                                 configReceiver = new BroadcastReceiver() {
                                     @Override
                                     public void onReceive(Context c, Intent intent) {
-                                        // 强制重读最新配置
-                                        Set<String> latest = getExcludedPackages(true);
-                                        XposedBridge.log(TAG + "收到配置变更，当前排除 " + latest.size() + " 个应用");
+                                        // 主通道：从广播 Intent 直接读取排除列表（最可靠）
+                                        Set<String> latest = null;
+                                        if (intent != null && intent.hasExtra(EXTRA_EXCLUDED)) {
+                                            String[] arr = intent.getStringArrayExtra(EXTRA_EXCLUDED);
+                                            if (arr != null) {
+                                                latest = new HashSet<>(Arrays.asList(arr));
+                                            }
+                                        }
+                                        if (latest == null) {
+                                            // 兜底：读影子文件
+                                            latest = readShadowExcluded();
+                                        }
+                                        updateExcluded(latest);
+                                        XposedBridge.log(TAG + "收到配置变更，当前排除 "
+                                                + latest.size() + " 个应用: " + latest);
                                         rebuildTunnel(c);
                                     }
                                 };

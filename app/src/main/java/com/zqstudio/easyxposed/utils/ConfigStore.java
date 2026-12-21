@@ -14,10 +14,12 @@ import java.util.Set;
  *
  * 关键点：
  * 1. 用 MODE_PRIVATE 写入，避免 API 24+ 使用 MODE_WORLD_READABLE 抛 SecurityException；
- * 2. 写完后主动把 shared_prefs xml chmod 644，让运行在其它进程、以 root 权限执行的
- *    Xposed Hook 侧（XSharedPreferences）能够读取到最新配置；
- * 3. commit() 同步落盘，保证 UI 勾选后 Hook 侧立即能读到；
- * 4. 每次变更递增版本号并发送广播，Hook 侧据此触发隧道重建，实现“勾选即生效”。
+ * 2. commit() 同步落盘；
+ * 3. 每次变更递增版本号并发送广播，且【把排除列表直接放进 Intent extra】——
+ *    这是跨进程传递配置最可靠的方式，绕开 XSharedPreferences 在 SELinux 下
+ *    无法读取其它 app 私有目录（app_data_file category 隔离）的问题；
+ * 4. 额外写一份影子配置到 /data/local/tmp（shell_data_file，所有 app 可读），
+ *    供 Hook 侧在进程重启后、尚未收到广播时冷启动读取。
  */
 public final class ConfigStore {
 
@@ -26,6 +28,10 @@ public final class ConfigStore {
     public static final String KEY_EXCLUDED = "excluded_packages";
     public static final String KEY_VERSION = "config_version";
     public static final String ACTION_CONFIG_CHANGED = "com.zqstudio.easyxposed.CONFIG_CHANGED";
+    /** 广播里携带排除列表的 extra key（String[]）。 */
+    public static final String EXTRA_EXCLUDED = "excluded_packages_extra";
+    /** 影子配置文件：/data/local/tmp 属 shell_data_file，普通 app 均可读。 */
+    public static final String SHADOW_PATH = "/data/local/tmp/easyxposed_excluded.cfg";
 
     private ConfigStore() {
     }
@@ -37,7 +43,7 @@ public final class ConfigStore {
         return raw == null ? new HashSet<String>() : new HashSet<String>(raw);
     }
 
-    /** 保存排除列表：同步落盘 + 变更计数 + 开放读取权限。 */
+    /** 保存排除列表：同步落盘 + 变更计数 + 影子文件。 */
     public static void save(Context ctx, Set<String> excluded) {
         SharedPreferences sp = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
         SharedPreferences.Editor e = sp.edit();
@@ -46,30 +52,52 @@ public final class ConfigStore {
                 : new HashSet<String>(excluded));
         e.putLong(KEY_VERSION, sp.getLong(KEY_VERSION, 0L) + 1L);
         e.commit();
-        makeWorldReadable(ctx);
+        writeShadow(excluded);
     }
 
-    /** 广播配置变更，Hook 侧收到后重建 VPN 隧道以应用最新排除列表。 */
-    public static void notifyChanged(Context ctx) {
+    /** 广播配置变更，并把排除列表放进 Intent，Hook 侧据此即时生效。 */
+    public static void notifyChanged(Context ctx, Set<String> excluded) {
         try {
             Intent i = new Intent(ACTION_CONFIG_CHANGED);
+            String[] arr = excluded == null
+                    ? new String[0]
+                    : excluded.toArray(new String[excluded.size()]);
+            i.putExtra(EXTRA_EXCLUDED, arr);
             ctx.sendBroadcast(i);
         } catch (Throwable ignored) {
         }
     }
 
-    /** 把 shared_prefs 文件权限置为 644，供 XSharedPreferences 跨进程读取。 */
-    private static void makeWorldReadable(Context ctx) {
-        try {
-            File prefsDir = new File(ctx.getFilesDir().getParentFile(), "shared_prefs");
-            File f = new File(prefsDir, PREF_NAME + ".xml");
-            if (f.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                f.setReadable(true, false);
-                //noinspection ResultOfMethodCallIgnored
-                f.setWritable(true, false);
+    /** 兼容旧调用：从本地配置读取后广播。 */
+    public static void notifyChanged(Context ctx) {
+        notifyChanged(ctx, load(ctx));
+    }
+
+    /**
+     * 写影子配置到 /data/local/tmp。该文件为 shell_data_file，所有 app 可读，
+     * 供 Hook 侧在冷启动（还没收到广播）时读取。每行一个包名。
+     */
+    private static void writeShadow(Set<String> excluded) {
+        StringBuilder sb = new StringBuilder();
+        if (excluded != null) {
+            for (String pkg : excluded) {
+                if (pkg != null && !pkg.isEmpty()) {
+                    sb.append(pkg).append('\n');
+                }
             }
+        }
+        java.io.FileOutputStream fos = null;
+        try {
+            File f = new File(SHADOW_PATH);
+            fos = new java.io.FileOutputStream(f, false);
+            fos.write(sb.toString().getBytes("UTF-8"));
+            fos.flush();
         } catch (Throwable ignored) {
+            // /data/local/tmp 通常不可被普通 app 写；失败无妨，广播通道是主路径
+        } finally {
+            if (fos != null) {
+                try { fos.close(); } catch (Throwable ignored) {}
+            }
         }
     }
 }

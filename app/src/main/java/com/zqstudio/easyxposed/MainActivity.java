@@ -48,6 +48,9 @@ public class MainActivity extends Activity {
         setContentView(R.layout.activity_main);
 
         excludedPackages = ConfigStore.load(this);
+        // 打开配置页即广播一次当前列表，让各进程（含加速器 VPN 进程）同步最新配置，
+        // 避免进程重启后、尚未勾选时缓存为空导致排除失效。
+        ConfigStore.notifyChanged(this, excludedPackages);
 
         EditText etSearch = findViewById(R.id.et_search);
         ListView lvApps = findViewById(R.id.lv_apps);
@@ -143,7 +146,7 @@ public class MainActivity extends Activity {
     /** 保存配置并广播通知 Hook 侧实时生效。 */
     private void commitAndNotify() {
         ConfigStore.save(this, excludedPackages);
-        ConfigStore.notifyChanged(this);
+        ConfigStore.notifyChanged(this, excludedPackages);
         updateCount();
         adapter.notifyDataSetChanged();
     }
