@@ -1,11 +1,10 @@
 package com.zqstudio.easyxposed;
 
 import android.annotation.SuppressLint;
-import android.content.BroadcastReceiver;
 import android.content.Context;
-import android.content.Intent;
-import android.content.IntentFilter;
+import android.database.Cursor;
 import android.net.IpPrefix;
+import android.net.Uri;
 import android.net.VpnService;
 import android.os.Build;
 
@@ -25,7 +24,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.WeakHashMap;
-import java.lang.reflect.Method;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -39,7 +37,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
  * 改进版 ForceGlobal Hook：
- * 1. 强制全局应用代理（自排除防回环 + 支持界面实时排除指定 App）。
+ * 1. 强制全局应用代理（自排除防回环 + 支持界面持久排除指定 App，建隧道时生效）。
  * 2. 支持屏蔽 IPv6（解决 Google Play 等应用因节点 IPv6 丢包导致的漫长等待超时）。
  * 3. 从 cn_routes.txt 剔除 Google 国内 CDN 网段，强制其走 VPN 防止运营商 QoS 限速。
  * 4. 精确网段抠洞（不因单个 DNS IP 跳过整个 /8 大网段）+ 默认路由兜底。
@@ -50,10 +48,10 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     private static final String ASSET_ROUTES = "assets/cn_routes.txt";
 
     // 与配置页面共用同一份常量定义
-    private static final String ACTION_CONFIG_CHANGED =
-            com.zqstudio.easyxposed.utils.ConfigStore.ACTION_CONFIG_CHANGED;
-    private static final String EXTRA_EXCLUDED =
-            com.zqstudio.easyxposed.utils.ConfigStore.EXTRA_EXCLUDED;
+    private static final Uri CONFIG_URI =
+            Uri.parse(com.zqstudio.easyxposed.utils.ConfigStore.CONTENT_URI);
+    private static final String COLUMN_PACKAGE =
+            com.zqstudio.easyxposed.utils.ConfigStore.COLUMN_PACKAGE;
     private static final String SHADOW_PATH =
             com.zqstudio.easyxposed.utils.ConfigStore.SHADOW_PATH;
 
@@ -82,20 +80,12 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     private List<Route> routes;
 
     /**
-     * 进程内排除列表权威缓存。由广播 Intent 携带的数据或影子文件填充，
-     * 完全不依赖跨进程 XSharedPreferences（后者在 SELinux category 隔离下读不到）。
+     * 进程内排除列表缓存。每次建立 VPN 隧道前从模块 ContentProvider 读取最新持久化配置，
+     * 不使用跨进程 XSharedPreferences（SELinux category 隔离下读不到模块私有目录），
+     * 也不依赖广播/重连，因此配置页勾选不会打断当前代理。
      */
     private volatile Set<String> cachedExcluded = Collections.emptySet();
-    private volatile long lastExcludedLoadMs = 0L;
-
-    // 配置变更广播监听：勾选/取消勾选后即时重建隧道
-    private volatile BroadcastReceiver configReceiver;
     private volatile Context appContext;
-    // 当前 VPN 服务实例（用于平滑重建）
-    private volatile Object vpnServiceInstance;
-    // 缓存加速器最近一次“启动连接”用的 Intent（含 COMMAND + V2RAY_CONFIG），
-    // 配置变更后用它重新调用 onStartCommand，走加速器自身完整重连流程。
-    private volatile Intent lastConnectIntent;
 
     private static final class Route {
         final InetAddress addr;
@@ -186,31 +176,65 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
 
     // ---------------------------------------------------------------- 配置读取
 
-    /**
-     * 读取排除列表：直接返回进程内缓存（由广播或影子文件填充）。
-     * 不再使用跨进程 XSharedPreferences —— 它无法读取模块 app 私有目录
-     * （app_data_file 带 SELinux category 隔离），实测加速器进程读到空集。
-     */
+    /** 返回当前进程内排除列表缓存。建隧道前会先调用 refreshExcludedFromProvider()。 */
     private Set<String> getExcludedPackages() {
         return cachedExcluded;
     }
 
-    /** 用广播/影子文件传来的最新列表更新进程内缓存。 */
     private void updateExcluded(Set<String> incoming) {
         cachedExcluded = incoming == null
-                ? Collections.emptySet()
-                : Collections.unmodifiableSet(new HashSet<>(incoming));
-        lastExcludedLoadMs = System.currentTimeMillis();
+                ? Collections.<String>emptySet()
+                : Collections.unmodifiableSet(new HashSet<String>(incoming));
     }
 
     /**
-     * 冷启动时从影子文件读取排除列表（/data/local/tmp 为 shell_data_file，所有 app 可读）。
-     * 若读不到则返回空集，等待广播推送。
+     * 从模块导出的 ContentProvider 读取最新持久化配置。
+     * 这是“一直生效”的核心：进程重启、加速器重连、开机后只要重新 establish()，
+     * 就会重新查询这里，拿到配置页保存的排除列表。
      */
+    private void refreshExcludedFromProvider() {
+        Set<String> fromProvider = queryExcludedFromProvider();
+        if (fromProvider != null) {
+            updateExcluded(fromProvider);
+            XposedBridge.log(TAG + "从配置 Provider 加载排除列表: " + fromProvider.size() + " 个");
+            return;
+        }
+        // Provider 暂不可用时，保留已有缓存；只有缓存为空才退回影子文件，
+        // 避免模块进程尚未启动时把已有配置误清空。
+        if (cachedExcluded.isEmpty()) {
+            updateExcluded(readShadowExcluded());
+        }
+    }
+
+    private Set<String> queryExcludedFromProvider() {
+        Context ctx = appContext;
+        if (ctx == null) return null;
+        Cursor cursor = null;
+        try {
+            cursor = ctx.getContentResolver().query(
+                    CONFIG_URI, new String[]{COLUMN_PACKAGE}, null, null, null);
+            if (cursor == null) return null;
+            Set<String> result = new HashSet<String>();
+            while (cursor.moveToNext()) {
+                String pkg = cursor.getString(0);
+                if (pkg != null && !pkg.isEmpty()) result.add(pkg);
+            }
+            return result;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "读取配置 Provider 失败: " + t);
+            return null;
+        } finally {
+            if (cursor != null) {
+                try { cursor.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    /** Provider 不可用时的兜底：从影子文件读取排除列表。 */
     private Set<String> readShadowExcluded() {
         File f = new File(SHADOW_PATH);
-        if (!f.exists()) return Collections.emptySet();
-        Set<String> out = new HashSet<>();
+        if (!f.exists()) return Collections.<String>emptySet();
+        Set<String> out = new HashSet<String>();
         BufferedReader br = null;
         try {
             br = new BufferedReader(new FileReader(f));
@@ -235,8 +259,8 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     @Override
     public void initZygote(StartupParam startupParam) {
         modulePath = startupParam.modulePath;
-        // 不再在此创建 XSharedPreferences：zygote 里创建的实例会被各进程 fork 复用，
-        // 且无法读取模块私有目录（SELinux category 隔离）。配置改由广播 + 影子文件传递。
+        // 不在此创建 XSharedPreferences：zygote 里创建的实例会被各进程 fork 复用，
+        // 且无法读取模块私有目录（SELinux category 隔离）。配置改由 ContentProvider 读取。
     }
 
     @Override
@@ -248,11 +272,7 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
             return;
         }
 
-        // 冷启动先用影子文件初始化排除列表，随后广播会推送最新值覆盖
-        updateExcluded(readShadowExcluded());
-
-        captureVpnService(lpparam);
-        registerConfigReceiver(lpparam);
+        captureApplicationContext(lpparam);
 
         hookAllowedApplication();
         hookDisallowedApplication();
@@ -377,7 +397,8 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
                                 }
                             }
 
-                            // 2. 应用用户在界面勾选的排除列表（每次建连前重载最新配置）
+                            // 2. 应用用户在界面勾选的排除列表（每次建连前从 Provider 重载最新配置）
+                            refreshExcludedFromProvider();
                             Set<String> excluded = getExcludedPackages();
                             int excludedOk = 0;
                             for (String pkg : excluded) {
@@ -416,157 +437,25 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
         }
     }
 
-    // ---------------------------------------------------------------- 实时生效
+    // ---------------------------------------------------------------- 配置上下文
 
     /**
-     * 捕获当前进程里的 VpnService 实例。
-     * VpnService 由加速器在独立进程/主线程创建，hook 其 onCreate 保存实例，
-     * 广播到来时借助它平滑重建隧道。
+     * 捕获当前进程的 Application Context，用于查询模块 ConfigProvider。
+     * 只保存 Context，不注册广播、不重放连接 Intent：配置变更不打断当前代理，
+     * 只在下一次建立 VPN 隧道时通过 Provider 读取最新持久化列表。
      */
-    private void captureVpnService(XC_LoadPackage.LoadPackageParam lpparam) {
-        try {
-            // VpnService 自身未声明 onCreate（继承自 Service），直接 hook VpnService.class
-            // 会抛 NoSuchMethodError。改为 hook Service.onCreate 并过滤出 VpnService 子类。
-            XposedHelpers.findAndHookMethod(android.app.Service.class, "onCreate",
-                    new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            Object o = param.thisObject;
-                            if (o instanceof VpnService) {
-                                vpnServiceInstance = o;
-                                XposedBridge.log(TAG + "已捕获 VpnService 实例: "
-                                        + o.getClass().getName());
-                                // 动态 hook 该类自身的 onStartCommand：
-                                // 加速器覆写了 onStartCommand，hook 父类 Service 无效。
-                                hookStartCommandOf(o.getClass());
-                            }
-                        }
-                    });
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "捕获 VpnService 实例失败: " + t);
-        }
-    }
-
-    /** 已 hook 过 onStartCommand 的类，避免重复 hook */
-    private volatile Class<?> hookedStartClass;
-
-    /**
-     * hook 加速器 VpnService 子类自身的 onStartCommand，缓存“启动连接”Intent。
-     * 该类（v2rayNG 架构）从 Intent 读取 COMMAND(枚举) 与 V2RAY_CONFIG，
-     * START 命令会 onDestroy 旧隧道再 startCore 建新隧道。保存这个 Intent，
-     * 配置变更后原样重放即可触发加速器自己的完整重连。
-     */
-    private void hookStartCommandOf(Class<?> cls) {
-        if (cls == null || cls == hookedStartClass) return;
-        hookedStartClass = cls;
-        try {
-            XposedBridge.hookAllMethods(cls, "onStartCommand", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    Intent intent = (Intent) param.args[0];
-                    if (intent == null) return;
-                    StringBuilder keys = new StringBuilder();
-                    try {
-                        android.os.Bundle ex = intent.getExtras();
-                        if (ex != null) {
-                            for (String k : ex.keySet()) keys.append(k).append(' ');
-                        }
-                    } catch (Throwable ignored) {
-                    }
-                    XposedBridge.log(TAG + "onStartCommand extra keys: " + keys
-                            + " action=" + intent.getAction());
-                    if (intent.hasExtra("V2RAY_CONFIG")) {
-                        lastConnectIntent = intent;
-                        XposedBridge.log(TAG + "已缓存加速器连接 Intent（含 V2RAY_CONFIG）");
-                    }
-                }
-            });
-            XposedBridge.log(TAG + "已 hook " + cls.getName() + ".onStartCommand");
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "hook onStartCommand 失败: " + t);
-        }
-    }
-
-    /**
-     * 注册配置变更广播接收器：配置页面勾选/取消勾选后发送广播，
-     * 这里立即强制刷新排除列表并重建 VPN 隧道，使“勾选即生效”。
-     */
-    private void registerConfigReceiver(XC_LoadPackage.LoadPackageParam lpparam) {
+    private void captureApplicationContext(XC_LoadPackage.LoadPackageParam lpparam) {
         try {
             XposedHelpers.findAndHookMethod(android.app.Application.class, "onCreate",
                     new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
-                            final Context ctx = (Context) param.thisObject;
-                            appContext = ctx;
-                            if (configReceiver != null) return;
-                            try {
-                                configReceiver = new BroadcastReceiver() {
-                                    @Override
-                                    public void onReceive(Context c, Intent intent) {
-                                        // 主通道：从广播 Intent 直接读取排除列表（最可靠）
-                                        Set<String> latest = null;
-                                        if (intent != null && intent.hasExtra(EXTRA_EXCLUDED)) {
-                                            String[] arr = intent.getStringArrayExtra(EXTRA_EXCLUDED);
-                                            if (arr != null) {
-                                                latest = new HashSet<>(Arrays.asList(arr));
-                                            }
-                                        }
-                                        if (latest == null) {
-                                            // 兜底：读影子文件
-                                            latest = readShadowExcluded();
-                                        }
-                                        updateExcluded(latest);
-                                        XposedBridge.log(TAG + "收到配置变更，当前排除 "
-                                                + latest.size() + " 个应用: " + latest);
-                                        // 触发加速器自身重连以立即应用；仅极短闪断，
-                                        // 未连接时不重放（rebuildTunnel 内部判断）。
-                                        rebuildTunnel(c);
-                                    }
-                                };
-                                IntentFilter filter = new IntentFilter(ACTION_CONFIG_CHANGED);
-                                if (Build.VERSION.SDK_INT >= 33) {
-                                    ctx.registerReceiver(configReceiver, filter, Context.RECEIVER_EXPORTED);
-                                } else {
-                                    ctx.registerReceiver(configReceiver, filter);
-                                }
-                                XposedBridge.log(TAG + "配置变更广播已注册");
-                            } catch (Throwable t) {
-                                XposedBridge.log(TAG + "注册配置广播失败: " + t);
-                            }
+                            appContext = (Context) param.thisObject;
+                            refreshExcludedFromProvider();
                         }
                     });
         } catch (Throwable t) {
-            XposedBridge.log(TAG + "安装配置广播 Hook 失败: " + t);
-        }
-    }
-
-    /**
-     * 触发加速器自身“重新连接”以应用最新排除列表。
-     *
-     * 为什么不用 onRevoke：那是 VpnService 被系统撤销的回调，直接调用只会关闭
-     * 隧道而加速器不会自动重连，导致长时间断网。
-     *
-     * 正确做法：重放加速器启动连接时用的那个 Intent（含 COMMAND + V2RAY_CONFIG），
-     * 调用其 onStartCommand。加速器会走自己的完整流程：onDestroy 旧隧道 →
-     * startCore → 新建隧道 → establish()，此时 hook 会用最新排除列表配置
-     * addDisallowedApplication。表现为极短暂闪断（与用户手动断开重连一致），
-     * 之后立即生效。
-     */
-    private void rebuildTunnel(Context ctx) {
-        if (vpnServiceInstance == null || lastConnectIntent == null) {
-            XposedBridge.log(TAG + "无连接 Intent 缓存（加速器未连接），配置将在下次建立 VPN 连接时生效");
-            return;
-        }
-        try {
-            Method m = vpnServiceInstance.getClass().getMethod(
-                    "onStartCommand", Intent.class, int.class, int.class);
-            m.setAccessible(true);
-            // 复用同一个 Intent：其中 COMMAND=START、V2RAY_CONFIG=当前配置
-            m.invoke(vpnServiceInstance, lastConnectIntent, 0, 0);
-            XposedBridge.log(TAG + "已重放加速器连接 Intent 触发重连，最新排除列表将生效");
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "重放连接 Intent 失败: " + t);
+            XposedBridge.log(TAG + "捕获 Application Context 失败: " + t);
         }
     }
 

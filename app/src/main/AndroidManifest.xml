@@ -22,6 +22,13 @@
             </intent-filter>
         </activity>
 
+        <!-- 供 Hook 进程读取持久化的排除应用列表；只读，无自定义权限 -->
+        <provider
+            android:name=".utils.ConfigProvider"
+            android:authorities="com.zqstudio.easyxposed.config"
+            android:exported="true"
+            android:grantUriPermissions="false" />
+
         <!-- 申明自己是xposed模块 -->
         <meta-data
             android:name="xposedmodule"

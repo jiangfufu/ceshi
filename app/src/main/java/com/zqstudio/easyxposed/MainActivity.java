@@ -31,7 +31,7 @@ import java.util.Set;
 /**
  * 代理分流配置页面。
  * 勾选 = 不走本模块代理（直连）；未勾选 = 默认走代理。
- * 任何勾选变更都会立即同步落盘并广播通知 Hook 侧重建隧道。
+ * 任何勾选变更都会同步落盘；不打断当前连接，下次建立代理隧道时自动生效。
  */
 public class MainActivity extends Activity {
 
@@ -48,9 +48,6 @@ public class MainActivity extends Activity {
         setContentView(R.layout.activity_main);
 
         excludedPackages = ConfigStore.load(this);
-        // 打开配置页即广播一次当前列表，让各进程（含加速器 VPN 进程）同步最新配置，
-        // 避免进程重启后、尚未勾选时缓存为空导致排除失效。
-        ConfigStore.notifyChanged(this, excludedPackages);
 
         EditText etSearch = findViewById(R.id.et_search);
         ListView lvApps = findViewById(R.id.lv_apps);
@@ -143,10 +140,9 @@ public class MainActivity extends Activity {
         adapter.notifyDataSetChanged();
     }
 
-    /** 保存配置并广播通知 Hook 侧实时生效。 */
+    /** 保存配置；不重连、不打断当前代理，下次建立隧道时读取最新列表。 */
     private void commitAndNotify() {
         ConfigStore.save(this, excludedPackages);
-        ConfigStore.notifyChanged(this, excludedPackages);
         updateCount();
         adapter.notifyDataSetChanged();
     }

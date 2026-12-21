@@ -1,7 +1,6 @@
 package com.zqstudio.easyxposed.utils;
 
 import android.content.Context;
-import android.content.Intent;
 import android.content.SharedPreferences;
 
 import java.io.File;
@@ -14,12 +13,11 @@ import java.util.Set;
  *
  * 关键点：
  * 1. 用 MODE_PRIVATE 写入，避免 API 24+ 使用 MODE_WORLD_READABLE 抛 SecurityException；
- * 2. commit() 同步落盘；
- * 3. 每次变更递增版本号并发送广播，且【把排除列表直接放进 Intent extra】——
- *    这是跨进程传递配置最可靠的方式，绕开 XSharedPreferences 在 SELinux 下
- *    无法读取其它 app 私有目录（app_data_file category 隔离）的问题；
- * 4. 额外写一份影子配置到 /data/local/tmp（shell_data_file，所有 app 可读），
- *    供 Hook 侧在进程重启后、尚未收到广播时冷启动读取。
+ * 2. commit() 同步落盘，配置开机/进程重启后仍然存在；
+ * 3. Hook 侧通过本模块导出的 ContentProvider 读取，绕开 XSharedPreferences 在 SELinux
+ *    category 隔离下无法读取其它 app 私有目录的问题；
+ * 4. 额外写一份影子配置到 /data/local/tmp（如果系统允许），作为 Provider 不可用时的兜底；
+ * 5. 不再发送配置变更广播，也不触发加速器重连；勾选后只在下次建立代理隧道时生效。
  */
 public final class ConfigStore {
 
@@ -27,10 +25,13 @@ public final class ConfigStore {
     public static final String PREF_NAME = "proxy_exclude_config";
     public static final String KEY_EXCLUDED = "excluded_packages";
     public static final String KEY_VERSION = "config_version";
-    public static final String ACTION_CONFIG_CHANGED = "com.zqstudio.easyxposed.CONFIG_CHANGED";
-    /** 广播里携带排除列表的 extra key（String[]）。 */
-    public static final String EXTRA_EXCLUDED = "excluded_packages_extra";
-    /** 影子配置文件：/data/local/tmp 属 shell_data_file，普通 app 均可读。 */
+
+    /** 供 Hook 进程跨进程读取排除列表的 ContentProvider。 */
+    public static final String AUTHORITY = "com.zqstudio.easyxposed.config";
+    public static final String CONTENT_URI = "content://" + AUTHORITY + "/excluded";
+    public static final String COLUMN_PACKAGE = "package_name";
+
+    /** 影子配置文件：系统允许时可供 Hook 侧在 Provider 不可用时冷启动读取。 */
     public static final String SHADOW_PATH = "/data/local/tmp/easyxposed_excluded.cfg";
 
     private ConfigStore() {
@@ -43,7 +44,7 @@ public final class ConfigStore {
         return raw == null ? new HashSet<String>() : new HashSet<String>(raw);
     }
 
-    /** 保存排除列表：同步落盘 + 变更计数 + 影子文件。 */
+    /** 保存排除列表：同步落盘 + 变更计数 + 影子文件兜底。 */
     public static void save(Context ctx, Set<String> excluded) {
         SharedPreferences sp = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
         SharedPreferences.Editor e = sp.edit();
@@ -55,27 +56,10 @@ public final class ConfigStore {
         writeShadow(excluded);
     }
 
-    /** 广播配置变更，并把排除列表放进 Intent，Hook 侧据此即时生效。 */
-    public static void notifyChanged(Context ctx, Set<String> excluded) {
-        try {
-            Intent i = new Intent(ACTION_CONFIG_CHANGED);
-            String[] arr = excluded == null
-                    ? new String[0]
-                    : excluded.toArray(new String[excluded.size()]);
-            i.putExtra(EXTRA_EXCLUDED, arr);
-            ctx.sendBroadcast(i);
-        } catch (Throwable ignored) {
-        }
-    }
-
-    /** 兼容旧调用：从本地配置读取后广播。 */
-    public static void notifyChanged(Context ctx) {
-        notifyChanged(ctx, load(ctx));
-    }
-
     /**
-     * 写影子配置到 /data/local/tmp。该文件为 shell_data_file，所有 app 可读，
-     * 供 Hook 侧在冷启动（还没收到广播）时读取。每行一个包名。
+     * 写影子配置到 /data/local/tmp。
+     * 该文件通常是 shell_data_file，普通 app 未必有写权限；失败无妨，
+     * 主通道是 {@link ConfigProvider}。
      */
     private static void writeShadow(Set<String> excluded) {
         StringBuilder sb = new StringBuilder();
@@ -93,7 +77,7 @@ public final class ConfigStore {
             fos.write(sb.toString().getBytes("UTF-8"));
             fos.flush();
         } catch (Throwable ignored) {
-            // /data/local/tmp 通常不可被普通 app 写；失败无妨，广播通道是主路径
+            // 无写权限时忽略：Provider 是主路径
         } finally {
             if (fos != null) {
                 try { fos.close(); } catch (Throwable ignored) {}
